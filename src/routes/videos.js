@@ -1,0 +1,363 @@
+const express = require('express');
+const axios = require('axios');
+const pool = require('../config/database');
+const auth = require('../middleware/auth');
+const { v4: uuidv4 } = require('uuid');
+
+const router = express.Router();
+
+// Context window limit
+const CONTEXT_WINDOW_LIMIT = parseInt(process.env.CONTEXT_WINDOW_LIMIT || '10');
+
+// Generate video (proxy to Lambda)
+router.post('/generate', auth, async (req, res) => {
+  try {
+    const { prompt, session_id, quality = '480p' } = req.body;
+
+    if (!prompt) {
+      return res.status(400).json({ error: 'Prompt is required' });
+    }
+
+    // Validate quality
+    const validQualities = ['480p', '720p', '1080p', '4k'];
+    const selectedQuality = validQualities.includes(quality) ? quality : '480p';
+
+    // Check user's subscription/usage limits
+    const usage = await pool.query(
+      'SELECT COUNT(*) as count FROM usage WHERE user_id = $1 AND created_at >= NOW() - INTERVAL \'1 month\'',
+      [req.user.userId]
+    );
+
+    // Get user's subscription tier
+    const userResult = await pool.query(
+      'SELECT subscription_tier FROM users WHERE id = $1',
+      [req.user.userId]
+    );
+
+    const subscriptionTier = userResult.rows[0]?.subscription_tier || 'free';
+
+    // Define limits per tier
+    const limits = {
+      free: 100,
+      pro: 500,
+      enterprise: 10000
+    };
+
+    const monthlyLimit = limits[subscriptionTier] || limits.free;
+
+    // Check if user has exceeded their limit
+    if (parseInt(usage.rows[0].count) >= monthlyLimit) {
+      return res.status(429).json({
+        error: 'Monthly limit exceeded',
+        usage: parseInt(usage.rows[0].count),
+        limit: monthlyLimit,
+        message: `You've reached your monthly limit of ${monthlyLimit} videos. Please upgrade your plan.`
+      });
+    }
+
+    // Session management
+    let currentSessionId = session_id;
+    let conversationHistory = [];
+
+    // Create or retrieve session
+    if (!currentSessionId) {
+      // Create new session
+      currentSessionId = uuidv4();
+      await pool.query(
+        'INSERT INTO chat_sessions (user_id, session_id, title) VALUES ($1, $2, $3)',
+        [req.user.userId, currentSessionId, prompt.substring(0, 100)]
+      );
+    } else {
+      // Verify session belongs to user and exists
+      const sessionCheck = await pool.query(
+        'SELECT id FROM chat_sessions WHERE session_id = $1 AND user_id = $2',
+        [currentSessionId, req.user.userId]
+      );
+
+      if (sessionCheck.rows.length === 0) {
+        // Session doesn't exist, create new one
+        currentSessionId = uuidv4();
+        await pool.query(
+          'INSERT INTO chat_sessions (user_id, session_id, title) VALUES ($1, $2, $3)',
+          [req.user.userId, currentSessionId, prompt.substring(0, 100)]
+        );
+      } else {
+        // Load conversation history for context
+        const historyResult = await pool.query(
+          `SELECT role, content FROM chat_messages
+           WHERE session_id = $1
+           ORDER BY created_at DESC
+           LIMIT $2`,
+          [currentSessionId, CONTEXT_WINDOW_LIMIT * 2]
+        );
+
+        // Reverse to get chronological order
+        conversationHistory = historyResult.rows.reverse();
+
+        // Update session activity
+        await pool.query(
+          'UPDATE chat_sessions SET last_activity = NOW(), updated_at = NOW() WHERE session_id = $1',
+          [currentSessionId]
+        );
+      }
+    }
+
+    // Add user message to history
+    await pool.query(
+      'INSERT INTO chat_messages (session_id, role, content, prompt) VALUES ($1, $2, $3, $4)',
+      [currentSessionId, 'user', `Generate Manim code for: ${prompt}`, prompt]
+    );
+
+    // Call Lambda API with session context and quality
+    try {
+      const response = await axios.post(
+        process.env.LAMBDA_API_URL,
+        {
+          prompt,
+          session_id: currentSessionId,
+          user_id: req.user.userId,
+          quality: selectedQuality,
+          conversation_history: conversationHistory
+        },
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': process.env.LAMBDA_API_KEY
+          },
+          timeout: 180000 // 3 minutes timeout for higher quality
+        }
+      );
+
+      // Track usage
+      await pool.query(
+        'INSERT INTO usage (user_id, session_id, prompt, video_url, s3_key, quality, generated_code, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [
+          req.user.userId,
+          currentSessionId,
+          prompt,
+          response.data.video_url || '',
+          response.data.s3_key || '',
+          selectedQuality,
+          response.data.generated_code || '',
+          'completed'
+        ]
+      );
+
+      // Add assistant message to history
+      await pool.query(
+        'INSERT INTO chat_messages (session_id, role, content, generated_code, video_url, s3_key, quality) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [
+          currentSessionId,
+          'assistant',
+          response.data.generated_code || '',
+          response.data.generated_code || '',
+          response.data.video_url || '',
+          response.data.s3_key || '',
+          selectedQuality
+        ]
+      );
+
+      // Clean up old messages beyond context window
+      await pool.query(
+        `DELETE FROM chat_messages
+         WHERE session_id = $1
+         AND id NOT IN (
+           SELECT id FROM chat_messages
+           WHERE session_id = $1
+           ORDER BY created_at DESC
+           LIMIT $2
+         )`,
+        [currentSessionId, CONTEXT_WINDOW_LIMIT * 2]
+      );
+
+      res.json({
+        ...response.data,
+        session_id: currentSessionId,
+        quality: selectedQuality,
+        usage: {
+          current: parseInt(usage.rows[0].count) + 1,
+          limit: monthlyLimit,
+          remaining: monthlyLimit - parseInt(usage.rows[0].count) - 1
+        }
+      });
+    } catch (lambdaError) {
+      console.error('Lambda API error:', lambdaError.message);
+
+      // Track failed attempt
+      await pool.query(
+        'INSERT INTO usage (user_id, session_id, prompt, quality, status) VALUES ($1, $2, $3, $4, $5)',
+        [req.user.userId, currentSessionId, prompt, selectedQuality, 'failed']
+      );
+
+      res.status(500).json({
+        error: 'Video generation failed',
+        message: lambdaError.response?.data?.error || lambdaError.message,
+        session_id: currentSessionId
+      });
+    }
+  } catch (error) {
+    console.error('Video generation error:', error);
+    res.status(500).json({ error: 'Server error during video generation' });
+  }
+});
+
+// Get user's videos
+router.get('/', auth, async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit) || 50;
+    const offset = parseInt(req.query.offset) || 0;
+
+    const result = await pool.query(
+      'SELECT id, prompt, video_url, s3_key, status, created_at FROM usage WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [req.user.userId, limit, offset]
+    );
+
+    // Get total count
+    const countResult = await pool.query(
+      'SELECT COUNT(*) as total FROM usage WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    res.json({
+      videos: result.rows,
+      total: parseInt(countResult.rows[0].total),
+      limit,
+      offset
+    });
+  } catch (error) {
+    console.error('Get videos error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get usage stats
+router.get('/stats', auth, async (req, res) => {
+  try {
+    // Monthly usage
+    const monthlyUsage = await pool.query(
+      'SELECT COUNT(*) as count FROM usage WHERE user_id = $1 AND created_at >= NOW() - INTERVAL \'1 month\'',
+      [req.user.userId]
+    );
+
+    // Total usage
+    const totalUsage = await pool.query(
+      'SELECT COUNT(*) as count FROM usage WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    // Get user's subscription tier
+    const userResult = await pool.query(
+      'SELECT subscription_tier FROM users WHERE id = $1',
+      [req.user.userId]
+    );
+
+    const subscriptionTier = userResult.rows[0]?.subscription_tier || 'free';
+
+    const limits = {
+      free: 100,
+      pro: 500,
+      enterprise: 10000
+    };
+
+    const monthlyLimit = limits[subscriptionTier] || limits.free;
+
+    res.json({
+      monthly: parseInt(monthlyUsage.rows[0].count),
+      total: parseInt(totalUsage.rows[0].count),
+      limit: monthlyLimit,
+      remaining: monthlyLimit - parseInt(monthlyUsage.rows[0].count),
+      subscription_tier: subscriptionTier
+    });
+  } catch (error) {
+    console.error('Get stats error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get user's chat sessions
+router.get('/sessions', auth, async (req, res) => {
+  try {
+    const limit = parseInt(req.query.limit) || 50;
+    const offset = parseInt(req.query.offset) || 0;
+
+    const result = await pool.query(
+      'SELECT session_id, title, created_at, updated_at, last_activity FROM chat_sessions WHERE user_id = $1 ORDER BY last_activity DESC LIMIT $2 OFFSET $3',
+      [req.user.userId, limit, offset]
+    );
+
+    const countResult = await pool.query(
+      'SELECT COUNT(*) as total FROM chat_sessions WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    res.json({
+      sessions: result.rows,
+      total: parseInt(countResult.rows[0].total),
+      limit,
+      offset
+    });
+  } catch (error) {
+    console.error('Get sessions error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Get messages for a session
+router.get('/sessions/:sessionId/messages', auth, async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+
+    // Verify session belongs to user
+    const sessionCheck = await pool.query(
+      'SELECT id FROM chat_sessions WHERE session_id = $1 AND user_id = $2',
+      [sessionId, req.user.userId]
+    );
+
+    if (sessionCheck.rows.length === 0) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+
+    const result = await pool.query(
+      'SELECT role, content, prompt, generated_code, video_url, s3_key, quality, created_at FROM chat_messages WHERE session_id = $1 ORDER BY created_at ASC',
+      [sessionId]
+    );
+
+    res.json({
+      session_id: sessionId,
+      messages: result.rows
+    });
+  } catch (error) {
+    console.error('Get messages error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Delete a session
+router.delete('/sessions/:sessionId', auth, async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+
+    // Verify session belongs to user
+    const sessionCheck = await pool.query(
+      'SELECT id FROM chat_sessions WHERE session_id = $1 AND user_id = $2',
+      [sessionId, req.user.userId]
+    );
+
+    if (sessionCheck.rows.length === 0) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+
+    // Delete session (messages will be deleted automatically due to CASCADE)
+    await pool.query(
+      'DELETE FROM chat_sessions WHERE session_id = $1 AND user_id = $2',
+      [sessionId, req.user.userId]
+    );
+
+    res.json({ message: 'Session deleted successfully' });
+  } catch (error) {
+    console.error('Delete session error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+module.exports = router;
