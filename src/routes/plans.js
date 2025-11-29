@@ -1,5 +1,6 @@
 const express = require('express');
 const auth = require('../middleware/auth');
+const pool = require('../config/database');
 
 const router = express.Router();
 
@@ -128,6 +129,12 @@ const MODELS = [
   },
 ];
 
+// Map Google Play product IDs to plan IDs (set via environment for Play Console SKUs)
+const GOOGLE_PLAY_PLAN_MAP = {
+  [process.env.GP_SUB_PRO_ID || '']: 'pro',
+  [process.env.GP_SUB_ULTRA_ID || '']: 'ultra',
+};
+
 // Helper function to get plan hierarchy level
 const getPlanLevel = (planId) => {
   const levels = { free: 0, pro: 1, ultra: 2 };
@@ -144,10 +151,46 @@ router.get('/plans', async (req, res) => {
   }
 });
 
+// Confirm Google Play purchase (client provides purchase token + product id)
+// NOTE: This is a lightweight placeholder. For production, validate the purchase token
+// against Google Play Developer API and handle renewals/webhooks.
+router.post('/plans/google-play/confirm', auth, async (req, res) => {
+  try {
+    const { productId, purchaseToken, orderId } = req.body;
+    if (!productId || !purchaseToken) {
+      return res.status(400).json({ error: 'Missing productId or purchaseToken' });
+    }
+
+    const normalizedMap = Object.entries(GOOGLE_PLAY_PLAN_MAP).reduce((acc, [key, value]) => {
+      if (key) acc[key] = value;
+      return acc;
+    }, {});
+
+    const planId = normalizedMap[productId];
+    if (!planId) {
+      return res.status(400).json({ error: 'Unknown productId', productId });
+    }
+
+    // Update user subscription tier
+    await pool.query(
+      `UPDATE users
+       SET subscription_tier = $1,
+           subscription_status = 'active',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2`,
+      [planId, req.user.userId]
+    );
+
+    res.json({ success: true, plan: planId });
+  } catch (error) {
+    console.error('Google Play confirm error:', error);
+    res.status(500).json({ error: 'Failed to confirm purchase' });
+  }
+});
+
 // Get video quality options (with user's plan status)
 router.get('/video-qualities', auth, async (req, res) => {
   try {
-    const pool = require('../config/database');
     const result = await pool.query(
       'SELECT subscription_tier FROM users WHERE id = $1',
       [req.user.userId]
@@ -181,7 +224,6 @@ router.get('/video-qualities', auth, async (req, res) => {
 // Get model options (with user's plan status)
 router.get('/models', auth, async (req, res) => {
   try {
-    const pool = require('../config/database');
     const result = await pool.query(
       'SELECT subscription_tier FROM users WHERE id = $1',
       [req.user.userId]
