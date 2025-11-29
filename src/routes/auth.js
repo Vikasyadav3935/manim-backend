@@ -1,9 +1,54 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const axios = require('axios');
+const crypto = require('crypto');
 const pool = require('../config/database');
+const admin = require('../config/firebase');
 
 const router = express.Router();
+const GOOGLE_TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
+
+const buildAuthResponse = (user, token) => ({
+  user: {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    subscription_tier: user.subscription_tier,
+    avatar_url: user.avatar_url,
+  },
+  token,
+});
+
+const issueJwt = (user) =>
+  jwt.sign(
+    { userId: user.id, email: user.email },
+    process.env.JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+
+const ensureDefaultApiKey = async (userId) => {
+  const existing = await pool.query(
+    'SELECT id FROM api_keys WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1',
+    [userId]
+  );
+
+  if (existing.rows.length === 0) {
+    const key = 'sk_' + crypto.randomBytes(32).toString('hex');
+    await pool.query(
+      'INSERT INTO api_keys (user_id, key, name) VALUES ($1, $2, $3)',
+      [userId, key, 'Default Key']
+    );
+    return key;
+  }
+
+  const keyResult = await pool.query(
+    'SELECT key FROM api_keys WHERE id = $1',
+    [existing.rows[0].id]
+  );
+
+  return keyResult.rows[0]?.key;
+};
 
 // Register
 router.post('/register', async (req, res) => {
@@ -30,29 +75,19 @@ router.post('/register', async (req, res) => {
 
     // Create user
     const result = await pool.query(
-      'INSERT INTO users (email, password, name) VALUES ($1, $2, $3) RETURNING id, email, name, subscription_tier',
+      `INSERT INTO users (email, password, name)
+       VALUES ($1, $2, $3)
+       RETURNING id, email, name, subscription_tier, avatar_url`,
       [email, hashedPassword, name]
     );
 
     const user = result.rows[0];
 
-    // Generate API key for user
-    const apiKey = 'sk_' + require('crypto').randomBytes(32).toString('hex');
-    await pool.query(
-      'INSERT INTO api_keys (user_id, key, name) VALUES ($1, $2, $3)',
-      [user.id, apiKey, 'Default Key']
-    );
-
-    // Generate JWT
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      process.env.JWT_SECRET,
-      { expiresIn: '7d' }
-    );
+    const apiKey = await ensureDefaultApiKey(user.id);
+    const token = issueJwt(user);
 
     res.status(201).json({
-      user,
-      token,
+      ...buildAuthResponse(user, token),
       apiKey,
       message: 'Registration successful'
     });
@@ -90,22 +125,9 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ error: 'Invalid credentials' });
     }
 
-    // Generate JWT
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      process.env.JWT_SECRET,
-      { expiresIn: '7d' }
-    );
+    const token = issueJwt(user);
 
-    res.json({
-      token,
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        subscription_tier: user.subscription_tier
-      }
-    });
+    res.json(buildAuthResponse(user, token));
   } catch (error) {
     console.error('Login error:', error);
     res.status(500).json({ error: 'Server error during login' });
@@ -124,7 +146,7 @@ router.get('/me', async (req, res) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
     const result = await pool.query(
-      'SELECT id, email, name, subscription_tier, subscription_status FROM users WHERE id = $1',
+      'SELECT id, email, name, subscription_tier, subscription_status, avatar_url FROM users WHERE id = $1',
       [decoded.userId]
     );
 
@@ -136,6 +158,98 @@ router.get('/me', async (req, res) => {
   } catch (error) {
     console.error('Get user error:', error);
     res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Firebase Google OAuth sign-in
+router.post('/oauth/google', async (req, res) => {
+  try {
+    console.log('=== FIREBASE AUTH REQUEST ===');
+    const { idToken } = req.body;
+
+    if (!idToken) {
+      console.error('✗ No idToken provided');
+      return res.status(400).json({ error: 'idToken is required' });
+    }
+
+    console.log('✓ Firebase ID Token received (first 50 chars):', idToken.substring(0, 50) + '...');
+    console.log('1. Verifying Firebase token...');
+
+    // Verify Firebase ID token
+    const decodedToken = await admin.auth().verifyIdToken(idToken);
+    console.log('✓ Firebase token verified');
+    console.log('   User ID:', decodedToken.uid);
+    console.log('   Email:', decodedToken.email);
+
+    const email = decodedToken.email;
+    const sub = decodedToken.uid;
+    const name = decodedToken.name || decodedToken.email?.split('@')[0] || 'New User';
+    const avatar = decodedToken.picture;
+
+    let userResult = await pool.query(
+      'SELECT id, email, name, subscription_tier, avatar_url, oauth_provider, oauth_sub FROM users WHERE oauth_provider = $1 AND oauth_sub = $2',
+      ['google', sub]
+    );
+
+    if (userResult.rows.length === 0) {
+      userResult = await pool.query(
+        'SELECT id, email, name, subscription_tier, avatar_url, oauth_provider, oauth_sub FROM users WHERE email = $1',
+        [email]
+      );
+    }
+
+    let user;
+    if (userResult.rows.length === 0) {
+      const hashedPassword = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10);
+      const insertResult = await pool.query(
+        `INSERT INTO users (email, password, name, avatar_url, oauth_provider, oauth_sub)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, email, name, subscription_tier, avatar_url`,
+        [email, hashedPassword, name, avatar, 'google', sub]
+      );
+      user = insertResult.rows[0];
+      await ensureDefaultApiKey(user.id);
+    } else {
+      const shouldUpdateProfile =
+        userResult.rows[0].name !== name || userResult.rows[0].avatar_url !== avatar;
+
+      if (shouldUpdateProfile) {
+        await pool.query(
+          'UPDATE users SET name = $1, avatar_url = $2, updated_at = NOW(), oauth_provider = $3, oauth_sub = $4 WHERE id = $5',
+          [name, avatar, 'google', sub, userResult.rows[0].id]
+        );
+      }
+
+      const refreshed = await pool.query(
+        'SELECT id, email, name, subscription_tier, avatar_url FROM users WHERE id = $1',
+        [userResult.rows[0].id]
+      );
+      user = refreshed.rows[0];
+    }
+
+    const token = issueJwt(user);
+
+    console.log('✓ User authenticated:', user.email);
+    console.log('✓ JWT issued');
+    console.log('============================');
+
+    res.json(buildAuthResponse(user, token));
+  } catch (error) {
+    console.error('=== FIREBASE AUTH ERROR ===');
+    console.error('Error name:', error.name);
+    console.error('Error message:', error.message);
+    console.error('Error code:', error.code);
+    console.error('Full error:', error);
+    console.error('============================');
+
+    if (error.code === 'auth/id-token-expired') {
+      return res.status(401).json({ error: 'Token expired', details: error.message });
+    }
+    if (error.code === 'auth/argument-error') {
+      return res.status(400).json({ error: 'Invalid token format', details: error.message });
+    }
+
+    res.status(500).json({ error: 'Firebase authentication failed', details: error.message });
   }
 });
 

@@ -12,7 +12,7 @@ const CONTEXT_WINDOW_LIMIT = parseInt(process.env.CONTEXT_WINDOW_LIMIT || '10');
 // Generate video (proxy to Lambda)
 router.post('/generate', auth, async (req, res) => {
   try {
-    const { prompt, session_id, quality = '480p' } = req.body;
+    const { prompt, session_id, quality = '480p', model = 'claude-sonnet-4-5', substype } = req.body;
 
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt is required' });
@@ -21,6 +21,11 @@ router.post('/generate', auth, async (req, res) => {
     // Validate quality
     const validQualities = ['480p', '720p', '1080p', '4k'];
     const selectedQuality = validQualities.includes(quality) ? quality : '480p';
+
+    // Validate model
+    const validModels = ['claude-sonnet-4-5', 'claude-opus-4-5', 'gemini-3-pro', 'gpt-5.1'];
+    const selectedModel = validModels.includes(model) ? model : 'claude-sonnet-4-5';
+    const validSubtypes = ['free', 'pro', 'ultra'];
 
     // Check user's subscription/usage limits
     const usage = await pool.query(
@@ -34,13 +39,14 @@ router.post('/generate', auth, async (req, res) => {
       [req.user.userId]
     );
 
-    const subscriptionTier = userResult.rows[0]?.subscription_tier || 'free';
+    const subscriptionTier = (userResult.rows[0]?.subscription_tier || 'free').toLowerCase();
 
     // Define limits per tier
     const limits = {
       free: 100,
       pro: 500,
-      enterprise: 10000
+      enterprise: 10000,
+      ultra: 10000
     };
 
     const monthlyLimit = limits[subscriptionTier] || limits.free;
@@ -108,8 +114,44 @@ router.post('/generate', auth, async (req, res) => {
       [currentSessionId, 'user', `Generate Manim code for: ${prompt}`, prompt]
     );
 
+    const pollJobStatus = async (statusUrl, jobId) => {
+      const start = Date.now();
+      const maxMs = parseInt(process.env.LAMBDA_STATUS_TIMEOUT_MS || '600000'); // default 10 minutes for heavy renders
+      const intervalMs = parseInt(process.env.LAMBDA_STATUS_POLL_MS || '3000');
+
+      while (Date.now() - start < maxMs) {
+        const statusResp = await axios.get(statusUrl, { timeout: 15000 });
+        if (statusResp.data?.status === 'completed' || statusResp.data?.video_url) {
+          return statusResp.data;
+        }
+        if (statusResp.data?.status === 'failed') {
+          const err = new Error(statusResp.data?.error || 'Job failed');
+          err.details = statusResp.data;
+          throw err;
+        }
+        await new Promise(r => setTimeout(r, intervalMs));
+      }
+
+      const err = new Error('Job status check timed out');
+      err.details = { job_id: jobId };
+      throw err;
+    };
+
     // Call Lambda API with session context and quality
     try {
+      const lambdaHeaders = {
+        'Content-Type': 'application/json',
+        ...(process.env.LAMBDA_API_KEY ? { 'x-api-key': process.env.LAMBDA_API_KEY } : {})
+      };
+
+      const effectiveSubtype = validSubtypes.includes((substype || '').toLowerCase())
+        ? (substype || '').toLowerCase()
+        : subscriptionTier === 'enterprise'
+          ? 'ultra'
+          : subscriptionTier === 'pro' || subscriptionTier === 'ultra'
+            ? subscriptionTier
+            : 'free';
+
       const response = await axios.post(
         process.env.LAMBDA_API_URL,
         {
@@ -117,16 +159,37 @@ router.post('/generate', auth, async (req, res) => {
           session_id: currentSessionId,
           user_id: req.user.userId,
           quality: selectedQuality,
-          conversation_history: conversationHistory
+          model: selectedModel,
+          conversation_history: conversationHistory,
+          substype: effectiveSubtype
         },
         {
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': process.env.LAMBDA_API_KEY
-          },
+          headers: lambdaHeaders,
           timeout: 180000 // 3 minutes timeout for higher quality
         }
       );
+
+      console.log('Lambda response status:', response.status);
+      console.log('Lambda response data keys:', Object.keys(response.data || {}));
+      if (response.data?.video_url) {
+        console.log('Lambda returned video_url:', response.data.video_url);
+      }
+
+      let finalData = response.data;
+
+      // If Lambda responds with async job info, poll the status endpoint
+      if (!response.data?.video_url && (response.data?.status_url || response.data?.job_id)) {
+        const lambdaBase = process.env.LAMBDA_API_URL.replace(/\/generate\/?$/, '');
+        const rawStatusUrl = response.data.status_url;
+        const statusUrl = rawStatusUrl
+          ? rawStatusUrl.startsWith('http')
+            ? rawStatusUrl
+            : `${lambdaBase}${rawStatusUrl.startsWith('/') ? '' : '/'}${rawStatusUrl}`
+          : `${lambdaBase}/status/${response.data.job_id}`;
+        console.log('Polling job status at:', statusUrl);
+        finalData = await pollJobStatus(statusUrl, response.data.job_id);
+        console.log('Final job status:', finalData.status, 'video_url:', finalData.video_url);
+      }
 
       // Track usage
       await pool.query(
@@ -135,10 +198,10 @@ router.post('/generate', auth, async (req, res) => {
           req.user.userId,
           currentSessionId,
           prompt,
-          response.data.video_url || '',
-          response.data.s3_key || '',
+          finalData.video_url || '',
+          finalData.s3_key || '',
           selectedQuality,
-          response.data.generated_code || '',
+          finalData.generated_code || '',
           'completed'
         ]
       );
@@ -149,10 +212,10 @@ router.post('/generate', auth, async (req, res) => {
         [
           currentSessionId,
           'assistant',
-          response.data.generated_code || '',
-          response.data.generated_code || '',
-          response.data.video_url || '',
-          response.data.s3_key || '',
+          finalData.generated_code || '',
+          finalData.generated_code || '',
+          finalData.video_url || '',
+          finalData.s3_key || '',
           selectedQuality
         ]
       );
@@ -171,9 +234,10 @@ router.post('/generate', auth, async (req, res) => {
       );
 
       res.json({
-        ...response.data,
+        ...finalData,
         session_id: currentSessionId,
         quality: selectedQuality,
+          model: selectedModel,
         usage: {
           current: parseInt(usage.rows[0].count) + 1,
           limit: monthlyLimit,
@@ -182,6 +246,10 @@ router.post('/generate', auth, async (req, res) => {
       });
     } catch (lambdaError) {
       console.error('Lambda API error:', lambdaError.message);
+      if (lambdaError.response) {
+        console.error('Lambda status:', lambdaError.response.status);
+        console.error('Lambda data:', lambdaError.response.data);
+      }
 
       // Track failed attempt
       await pool.query(
@@ -189,10 +257,11 @@ router.post('/generate', auth, async (req, res) => {
         [req.user.userId, currentSessionId, prompt, selectedQuality, 'failed']
       );
 
-      res.status(500).json({
+      res.status(lambdaError.response?.status || 500).json({
         error: 'Video generation failed',
         message: lambdaError.response?.data?.error || lambdaError.message,
-        session_id: currentSessionId
+        session_id: currentSessionId,
+        details: lambdaError.response?.data
       });
     }
   } catch (error) {

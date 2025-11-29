@@ -8,7 +8,7 @@ const router = express.Router();
 router.get('/profile', auth, async (req, res) => {
   try {
     const result = await pool.query(
-      'SELECT id, email, name, subscription_tier, subscription_status, created_at FROM users WHERE id = $1',
+      'SELECT id, email, name, avatar_url, subscription_tier, subscription_status, created_at FROM users WHERE id = $1',
       [req.user.userId]
     );
 
@@ -29,7 +29,7 @@ router.put('/profile', auth, async (req, res) => {
     const { name } = req.body;
 
     const result = await pool.query(
-      'UPDATE users SET name = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING id, email, name, subscription_tier',
+      'UPDATE users SET name = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING id, email, name, avatar_url, subscription_tier',
       [name, req.user.userId]
     );
 
