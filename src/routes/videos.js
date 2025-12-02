@@ -12,7 +12,13 @@ const CONTEXT_WINDOW_LIMIT = parseInt(process.env.CONTEXT_WINDOW_LIMIT || '10');
 // Generate video (proxy to Lambda)
 router.post('/generate', auth, async (req, res) => {
   try {
-    const { prompt, session_id, quality = '480p', model = 'claude-sonnet-4-5', substype } = req.body;
+    const {
+      prompt,
+      session_id,
+      quality = '480p',
+      model = 'claude-sonnet-4-5',
+      substype,
+    } = req.body;
 
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt is required' });
@@ -114,13 +120,21 @@ router.post('/generate', auth, async (req, res) => {
       [currentSessionId, 'user', `Generate Manim code for: ${prompt}`, prompt]
     );
 
-    const pollJobStatus = async (statusUrl, jobId) => {
+    const pollJobStatus = async (statusUrl, jobId, maxMs) => {
       const start = Date.now();
-      const maxMs = parseInt(process.env.LAMBDA_STATUS_TIMEOUT_MS || '600000'); // default 10 minutes for heavy renders
       const intervalMs = parseInt(process.env.LAMBDA_STATUS_POLL_MS || '3000');
 
       while (Date.now() - start < maxMs) {
-        const statusResp = await axios.get(statusUrl, { timeout: 15000 });
+        let statusResp;
+        try {
+          statusResp = await axios.get(statusUrl, { timeout: 15000 });
+        } catch (err) {
+          console.error('Status poll error:', err.message);
+          if (err.response) {
+            console.error('Status poll resp:', err.response.status, err.response.data);
+          }
+          throw err;
+        }
         if (statusResp.data?.status === 'completed' || statusResp.data?.video_url) {
           return statusResp.data;
         }
@@ -144,6 +158,9 @@ router.post('/generate', auth, async (req, res) => {
         ...(process.env.LAMBDA_API_KEY ? { 'x-api-key': process.env.LAMBDA_API_KEY } : {})
       };
 
+      const defaultPollMs = 600000; // default 10 minutes for generation
+      const pollMaxMs = parseInt(process.env.LAMBDA_STATUS_TIMEOUT_MS || `${defaultPollMs}`);
+
       const effectiveSubtype = validSubtypes.includes((substype || '').toLowerCase())
         ? (substype || '').toLowerCase()
         : subscriptionTier === 'enterprise'
@@ -152,17 +169,24 @@ router.post('/generate', auth, async (req, res) => {
             ? subscriptionTier
             : 'free';
 
+      const lambdaPayload = {
+        prompt,
+        session_id: currentSessionId,
+        user_id: req.user.userId,
+        quality: selectedQuality,
+        model: selectedModel,
+        conversation_history: conversationHistory,
+        substype: effectiveSubtype
+      };
+
+      console.log('Calling Lambda with payload:', {
+        ...lambdaPayload,
+        prompt: `[${prompt.length} chars]`
+      });
+
       const response = await axios.post(
         process.env.LAMBDA_API_URL,
-        {
-          prompt,
-          session_id: currentSessionId,
-          user_id: req.user.userId,
-          quality: selectedQuality,
-          model: selectedModel,
-          conversation_history: conversationHistory,
-          substype: effectiveSubtype
-        },
+        lambdaPayload,
         {
           headers: lambdaHeaders,
           timeout: 180000 // 3 minutes timeout for higher quality
@@ -187,7 +211,7 @@ router.post('/generate', auth, async (req, res) => {
             : `${lambdaBase}${rawStatusUrl.startsWith('/') ? '' : '/'}${rawStatusUrl}`
           : `${lambdaBase}/status/${response.data.job_id}`;
         console.log('Polling job status at:', statusUrl);
-        finalData = await pollJobStatus(statusUrl, response.data.job_id);
+        finalData = await pollJobStatus(statusUrl, response.data.job_id, pollMaxMs);
         console.log('Final job status:', finalData.status, 'video_url:', finalData.video_url);
       }
 
