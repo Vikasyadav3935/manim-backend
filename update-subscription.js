@@ -17,7 +17,7 @@ async function updateSubscription() {
     console.log('Connecting to database...');
 
     const email = 'airbender451@gmail.com';
-    const subscriptionTier = 2; // Ultra tier
+    const subscriptionTier = 'pro';
     const subscriptionStatus = 'active';
 
     // Update user subscription tier
@@ -41,13 +41,13 @@ async function updateSubscription() {
     console.log('User ID:', user.id);
     console.log('Email:', user.email);
     console.log('Name:', user.name);
-    console.log('Subscription Tier:', user.subscription_tier, '(Ultra)');
+    console.log('Subscription Tier:', user.subscription_tier, '(Pro)');
     console.log('Subscription Status:', user.subscription_status);
 
     // Also create a subscription record
     await pool.query(
       `INSERT INTO subscriptions (user_id, plan, status, created_at, updated_at)
-       VALUES ($1, 'ultra', 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       VALUES ($1, 'pro', 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT DO NOTHING`,
       [user.id]
     );

@@ -3,11 +3,22 @@ const axios = require('axios');
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 const { v4: uuidv4 } = require('uuid');
+const {
+  PLAN_LIMITS,
+  PLANS,
+  normalizeTier,
+} = require('../config/plans');
 
 const router = express.Router();
 
 // Context window limit
 const CONTEXT_WINDOW_LIMIT = parseInt(process.env.CONTEXT_WINDOW_LIMIT || '10');
+const ALL_VALID_QUALITIES = Array.from(
+  new Set(PLANS.flatMap(plan => plan.allowedQualities || []))
+);
+const ALL_VALID_MODELS = Array.from(
+  new Set(PLANS.flatMap(plan => plan.allowedModels || []))
+);
 
 // Generate video (proxy to Lambda)
 router.post('/generate', auth, async (req, res) => {
@@ -25,19 +36,18 @@ router.post('/generate', auth, async (req, res) => {
     }
 
     // Validate quality
-    const validQualities = ['480p', '720p', '1080p', '4k'];
-    const selectedQuality = validQualities.includes(quality) ? quality : '480p';
+    const selectedQuality = ALL_VALID_QUALITIES.includes(quality) ? quality : '480p';
 
     // Validate model
-    const validModels = ['claude-sonnet-4-5', 'claude-opus-4-5', 'gemini-3-pro', 'gpt-5.1'];
-    const selectedModel = validModels.includes(model) ? model : 'claude-sonnet-4-5';
-    const validSubtypes = ['free', 'pro', 'ultra'];
+    const selectedModel = ALL_VALID_MODELS.includes(model) ? model : 'claude-sonnet-4-5';
+    const validSubtypes = ['free', 'pro'];
 
     // Check user's subscription/usage limits
-    const usage = await pool.query(
+    const usageResult = await pool.query(
       'SELECT COUNT(*) as count FROM usage WHERE user_id = $1 AND created_at >= NOW() - INTERVAL \'1 month\'',
       [req.user.userId]
     );
+    const usageCount = parseInt(usageResult.rows[0].count);
 
     // Get user's subscription tier
     const userResult = await pool.query(
@@ -45,25 +55,38 @@ router.post('/generate', auth, async (req, res) => {
       [req.user.userId]
     );
 
-    const subscriptionTier = (userResult.rows[0]?.subscription_tier || 'free').toLowerCase();
+    const subscriptionTier = normalizeTier(userResult.rows[0]?.subscription_tier);
+    const planDetails = PLANS.find(p => p.id === subscriptionTier) || PLANS[0];
 
     // Define limits per tier
-    const limits = {
-      free: 100,
-      pro: 500,
-      enterprise: 10000,
-      ultra: 10000
-    };
-
-    const monthlyLimit = limits[subscriptionTier] || limits.free;
+    const monthlyLimit =
+      planDetails?.renders || PLAN_LIMITS[subscriptionTier] || PLAN_LIMITS.free;
 
     // Check if user has exceeded their limit
-    if (parseInt(usage.rows[0].count) >= monthlyLimit) {
+    if (usageCount >= monthlyLimit) {
       return res.status(429).json({
         error: 'Monthly limit exceeded',
-        usage: parseInt(usage.rows[0].count),
-        limit: monthlyLimit,
+        usage: { current: usageCount, limit: monthlyLimit, remaining: 0 },
         message: `You've reached your monthly limit of ${monthlyLimit} videos. Please upgrade your plan.`
+      });
+    }
+
+    // Enforce plan-based feature access
+    const allowedQualities = planDetails.allowedQualities || ['480p'];
+    if (!allowedQualities.includes(selectedQuality)) {
+      return res.status(403).json({
+        error: 'Upgrade required for selected quality',
+        requiredPlan: 'pro',
+        message: 'Upgrade to Pro to render in this quality.',
+      });
+    }
+
+    const allowedModels = planDetails.allowedModels || ['claude-sonnet-4-5'];
+    if (!allowedModels.includes(selectedModel)) {
+      return res.status(403).json({
+        error: 'Upgrade required for selected model',
+        requiredPlan: 'pro',
+        message: 'Upgrade to Pro to use this model.',
       });
     }
 
@@ -163,11 +186,9 @@ router.post('/generate', auth, async (req, res) => {
 
       const effectiveSubtype = validSubtypes.includes((substype || '').toLowerCase())
         ? (substype || '').toLowerCase()
-        : subscriptionTier === 'enterprise'
-          ? 'ultra'
-          : subscriptionTier === 'pro' || subscriptionTier === 'ultra'
-            ? subscriptionTier
-            : 'free';
+        : subscriptionTier === 'pro'
+          ? 'pro'
+          : 'free';
 
       const lambdaPayload = {
         prompt,
@@ -261,11 +282,11 @@ router.post('/generate', auth, async (req, res) => {
         ...finalData,
         session_id: currentSessionId,
         quality: selectedQuality,
-          model: selectedModel,
+        model: selectedModel,
         usage: {
-          current: parseInt(usage.rows[0].count) + 1,
+          current: usageCount + 1,
           limit: monthlyLimit,
-          remaining: monthlyLimit - parseInt(usage.rows[0].count) - 1
+          remaining: Math.max(0, monthlyLimit - usageCount - 1)
         }
       });
     } catch (lambdaError) {
@@ -345,21 +366,18 @@ router.get('/stats', auth, async (req, res) => {
     );
 
     const subscriptionTier = userResult.rows[0]?.subscription_tier || 'free';
-
-    const limits = {
-      free: 100,
-      pro: 500,
-      enterprise: 10000
-    };
-
-    const monthlyLimit = limits[subscriptionTier] || limits.free;
+    const normalizedTier = normalizeTier(subscriptionTier);
+    const planDetails =
+      PLANS.find(p => p.id === normalizedTier) || PLANS.find(p => p.id === 'free');
+    const monthlyLimit =
+      planDetails?.renders || PLAN_LIMITS[normalizedTier] || PLAN_LIMITS.free;
 
     res.json({
       monthly: parseInt(monthlyUsage.rows[0].count),
       total: parseInt(totalUsage.rows[0].count),
       limit: monthlyLimit,
-      remaining: monthlyLimit - parseInt(monthlyUsage.rows[0].count),
-      subscription_tier: subscriptionTier
+      remaining: Math.max(0, monthlyLimit - parseInt(monthlyUsage.rows[0].count)),
+      subscription_tier: normalizedTier
     });
   } catch (error) {
     console.error('Get stats error:', error);
