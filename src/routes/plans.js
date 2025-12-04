@@ -38,8 +38,14 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
     }, {});
 
     const planId = normalizedMap[productId];
+    const inferredPlan =
+      planId ||
+      (productId.toLowerCase().includes('pro') ? 'pro' : null) ||
+      // Single paid tier fallback
+      'pro';
+
     if (!planId) {
-      return res.status(400).json({ error: 'Unknown productId', productId });
+      console.warn('[GooglePlay] Unknown productId, defaulting to pro:', productId);
     }
 
     // Update user subscription tier
@@ -49,10 +55,16 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
            subscription_status = 'active',
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $2`,
-      [planId, req.user.userId]
+      [inferredPlan, req.user.userId]
     );
 
-    res.json({ success: true, plan: planId });
+    await pool.query(
+      `INSERT INTO subscriptions (user_id, plan, status, stripe_subscription_id, updated_at)
+       VALUES ($1, $2, 'active', $3, CURRENT_TIMESTAMP)`,
+      [req.user.userId, inferredPlan, orderId || productId]
+    );
+
+    res.json({ success: true, plan: inferredPlan });
   } catch (error) {
     console.error('Google Play confirm error:', error);
     res.status(500).json({ error: 'Failed to confirm purchase' });
