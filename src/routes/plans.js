@@ -28,6 +28,12 @@ router.get('/plans', async (req, res) => {
 router.post('/plans/google-play/confirm', auth, async (req, res) => {
   try {
     const { productId, purchaseToken, orderId } = req.body;
+    console.log('[GooglePlay] confirm request', {
+      productId,
+      purchaseTokenPresent: !!purchaseToken,
+      orderId,
+      userId: req.user.userId,
+    });
     if (!productId || !purchaseToken) {
       return res.status(400).json({ error: 'Missing productId or purchaseToken' });
     }
@@ -47,6 +53,8 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
     if (!planId) {
       console.warn('[GooglePlay] Unknown productId, defaulting to pro:', productId);
     }
+
+    console.log('[GooglePlay] mapping resolved', { productId, planId, inferredPlan });
 
     // Update user subscription tier
     await pool.query(
