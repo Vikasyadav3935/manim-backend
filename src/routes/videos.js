@@ -20,6 +20,14 @@ const ALL_VALID_MODELS = Array.from(
   new Set(PLANS.flatMap(plan => plan.allowedModels || []))
 );
 
+const getLambdaBaseUrl = () =>
+  (process.env.LAMBDA_API_URL || '').replace(/\/generate\/?$/, '');
+
+const buildLambdaHeaders = () => ({
+  'Content-Type': 'application/json',
+  ...(process.env.LAMBDA_API_KEY ? { 'x-api-key': process.env.LAMBDA_API_KEY } : {})
+});
+
 // Generate video (proxy to Lambda)
 router.post('/generate', auth, async (req, res) => {
   try {
@@ -146,6 +154,7 @@ router.post('/generate', auth, async (req, res) => {
     const pollJobStatus = async (statusUrl, jobId, maxMs) => {
       const start = Date.now();
       const intervalMs = parseInt(process.env.LAMBDA_STATUS_POLL_MS || '3000');
+      let lastStatus = null;
 
       while (Date.now() - start < maxMs) {
         let statusResp;
@@ -158,6 +167,7 @@ router.post('/generate', auth, async (req, res) => {
           }
           throw err;
         }
+        lastStatus = statusResp.data;
         if (statusResp.data?.status === 'completed' || statusResp.data?.video_url) {
           return statusResp.data;
         }
@@ -170,17 +180,13 @@ router.post('/generate', auth, async (req, res) => {
       }
 
       const err = new Error('Job status check timed out');
-      err.details = { job_id: jobId };
+      err.details = { job_id: jobId, lastStatus };
       throw err;
     };
 
     // Call Lambda API with session context and quality
     try {
-      const lambdaHeaders = {
-        'Content-Type': 'application/json',
-        ...(process.env.LAMBDA_API_KEY ? { 'x-api-key': process.env.LAMBDA_API_KEY } : {})
-      };
-
+      const lambdaHeaders = buildLambdaHeaders();
       const defaultPollMs = 600000; // default 10 minutes for generation
       const pollMaxMs = parseInt(process.env.LAMBDA_STATUS_TIMEOUT_MS || `${defaultPollMs}`);
 
@@ -205,6 +211,7 @@ router.post('/generate', auth, async (req, res) => {
         prompt: `[${prompt.length} chars]`
       });
 
+      const lambdaBase = getLambdaBaseUrl();
       const response = await axios.post(
         process.env.LAMBDA_API_URL,
         lambdaPayload,
@@ -224,7 +231,6 @@ router.post('/generate', auth, async (req, res) => {
 
       // If Lambda responds with async job info, poll the status endpoint
       if (!response.data?.video_url && (response.data?.status_url || response.data?.job_id)) {
-        const lambdaBase = process.env.LAMBDA_API_URL.replace(/\/generate\/?$/, '');
         const rawStatusUrl = response.data.status_url;
         const statusUrl = rawStatusUrl
           ? rawStatusUrl.startsWith('http')
@@ -234,6 +240,13 @@ router.post('/generate', auth, async (req, res) => {
         console.log('Polling job status at:', statusUrl);
         finalData = await pollJobStatus(statusUrl, response.data.job_id, pollMaxMs);
         console.log('Final job status:', finalData.status, 'video_url:', finalData.video_url);
+        finalData.status_url = statusUrl;
+      } else if (response.data?.job_id) {
+        // Ensure status_url is always present for clients to poll if needed
+        const lambdaBase = getLambdaBaseUrl();
+        finalData.status_url =
+          response.data.status_url ||
+          `${lambdaBase}/status/${response.data.job_id}`;
       }
 
       // Track usage
@@ -281,6 +294,7 @@ router.post('/generate', auth, async (req, res) => {
       res.json({
         ...finalData,
         session_id: currentSessionId,
+        status_url: finalData.status_url,
         quality: selectedQuality,
         model: selectedModel,
         usage: {
@@ -296,6 +310,14 @@ router.post('/generate', auth, async (req, res) => {
         console.error('Lambda data:', lambdaError.response.data);
       }
 
+      const lambdaBase = getLambdaBaseUrl();
+      const fallbackJobId =
+        lambdaError.response?.data?.job_id || lambdaError.details?.job_id;
+      const statusUrl =
+        lambdaError.response?.data?.status_url ||
+        lambdaError.details?.status_url ||
+        (fallbackJobId ? `${lambdaBase}/status/${fallbackJobId}` : undefined);
+
       // Track failed attempt
       await pool.query(
         'INSERT INTO usage (user_id, session_id, prompt, quality, status) VALUES ($1, $2, $3, $4, $5)',
@@ -306,12 +328,43 @@ router.post('/generate', auth, async (req, res) => {
         error: 'Video generation failed',
         message: lambdaError.response?.data?.error || lambdaError.message,
         session_id: currentSessionId,
-        details: lambdaError.response?.data
+        details: lambdaError.response?.data || lambdaError.details,
+        job_id: fallbackJobId,
+        status_url: statusUrl
       });
     }
   } catch (error) {
     console.error('Video generation error:', error);
     res.status(500).json({ error: 'Server error during video generation' });
+  }
+});
+
+// Proxy job status for clients (includes stage/progress)
+router.get('/status/:jobId', auth, async (req, res) => {
+  const { jobId } = req.params;
+  const lambdaBase = getLambdaBaseUrl();
+  const statusUrl = `${lambdaBase}/status/${jobId}`;
+
+  try {
+    const response = await axios.get(statusUrl, {
+      headers: buildLambdaHeaders(),
+      timeout: 20000
+    });
+    res.json({
+      ...response.data,
+      status_url: statusUrl
+    });
+  } catch (error) {
+    console.error('Lambda status proxy error:', error.message);
+    if (error.response) {
+      console.error('Lambda status proxy details:', error.response.data);
+    }
+    res.status(error.response?.status || 500).json({
+      error: 'Failed to fetch job status',
+      job_id: jobId,
+      status_url: statusUrl,
+      details: error.response?.data
+    });
   }
 });
 

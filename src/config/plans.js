@@ -4,12 +4,12 @@ const PLANS = [
     name: 'Free',
     price: 0,
     priceLabel: 'Forever',
-    renders: 10,
-    rendersLabel: '10 renders/month',
+    renders: 5,
+    rendersLabel: '5 renders/month',
     color: '#6B7280',
     icon: 'sparkles-outline',
     features: [
-      '10 animation renders per month',
+      '5 animation renders per month',
       '480p video quality',
       'Basic templates',
       'Export to MP4',
@@ -94,7 +94,7 @@ const MODELS = [
 ];
 
 const PLAN_LIMITS = {
-  free: 10,
+  free: 5,
   pro: 200,
   enterprise: 10000,
 };
