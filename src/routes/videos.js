@@ -6,6 +6,7 @@ const { v4: uuidv4 } = require('uuid');
 const {
   PLAN_LIMITS,
   PLANS,
+  MODELS,
   normalizeTier,
 } = require('../config/plans');
 
@@ -27,6 +28,59 @@ const buildLambdaHeaders = () => ({
   'Content-Type': 'application/json',
   ...(process.env.LAMBDA_API_KEY ? { 'x-api-key': process.env.LAMBDA_API_KEY } : {})
 });
+
+// Map frontend model value to actual API model name
+const getApiModelName = (modelValue) => {
+  const modelConfig = MODELS.find(m => m.value === modelValue);
+  return modelConfig?.apiModel || modelValue;
+};
+
+const toIntOrNull = (value) => {
+  if (value === undefined || value === null) return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.round(num) : null;
+};
+
+const extractTokenUsage = (data = {}) => {
+  const usage = data.token_usage || data.usage || data.tokens || {};
+  const promptTokens = toIntOrNull(
+    usage.prompt_tokens ?? usage.prompt ?? data.prompt_tokens
+  );
+  const completionTokens = toIntOrNull(
+    usage.completion_tokens ?? usage.completion ?? data.completion_tokens
+  );
+  const totalTokens = toIntOrNull(
+    usage.total_tokens ??
+    usage.total ??
+    data.total_tokens ??
+    data.token_count ??
+    data.tokens_used ??
+    data.totalTokens ??
+    usage.tokens
+  );
+
+  const derivedTotal = totalTokens ?? (
+    promptTokens !== null && completionTokens !== null
+      ? promptTokens + completionTokens
+      : null
+  );
+
+  const modelUsed = data.model || data.model_used || data.modelName || usage.model;
+
+  const hasAnyTokenValue =
+    promptTokens !== null ||
+    completionTokens !== null ||
+    derivedTotal !== null;
+
+  if (!hasAnyTokenValue) return null;
+
+  return {
+    model: modelUsed,
+    promptTokens,
+    completionTokens,
+    totalTokens: derivedTotal
+  };
+};
 
 // Generate video (proxy to Lambda)
 router.post('/generate', auth, async (req, res) => {
@@ -155,6 +209,7 @@ router.post('/generate', auth, async (req, res) => {
       const start = Date.now();
       const intervalMs = parseInt(process.env.LAMBDA_STATUS_POLL_MS || '3000');
       let lastStatus = null;
+      let lastStage = null;
 
       while (Date.now() - start < maxMs) {
         let statusResp;
@@ -168,6 +223,18 @@ router.post('/generate', auth, async (req, res) => {
           throw err;
         }
         lastStatus = statusResp.data;
+        const { status, stage, stage_message, progress } = statusResp.data || {};
+
+        if (stage && stage !== lastStage) {
+          console.log(
+            '[Lambda job]', jobId,
+            'stage:', stage,
+            stage_message || '',
+            typeof progress === 'number' ? `progress: ${progress}%` : ''
+          );
+          lastStage = stage;
+        }
+
         if (statusResp.data?.status === 'completed' || statusResp.data?.video_url) {
           return statusResp.data;
         }
@@ -201,7 +268,7 @@ router.post('/generate', auth, async (req, res) => {
         session_id: currentSessionId,
         user_id: req.user.userId,
         quality: selectedQuality,
-        model: selectedModel,
+        model: getApiModelName(selectedModel),
         conversation_history: conversationHistory,
         substype: effectiveSubtype
       };
@@ -247,6 +314,38 @@ router.post('/generate', auth, async (req, res) => {
         finalData.status_url =
           response.data.status_url ||
           `${lambdaBase}/status/${response.data.job_id}`;
+      }
+
+      const tokenUsage = extractTokenUsage(finalData);
+
+      if (tokenUsage) {
+        const modelUsed =
+          tokenUsage.model ||
+          getApiModelName(selectedModel) ||
+          selectedModel;
+
+        try {
+          await pool.query(
+            `INSERT INTO model_usage (
+              user_id,
+              session_id,
+              model,
+              prompt_tokens,
+              completion_tokens,
+              total_tokens
+            ) VALUES ($1, $2, $3, $4, $5, $6)`,
+            [
+              req.user.userId,
+              currentSessionId,
+              modelUsed,
+              tokenUsage.promptTokens,
+              tokenUsage.completionTokens,
+              tokenUsage.totalTokens
+            ]
+          );
+        } catch (dbError) {
+          console.error('Failed to record model usage:', dbError);
+        }
       }
 
       // Track usage

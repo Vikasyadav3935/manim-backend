@@ -9,6 +9,7 @@ const apikeyRoutes = require('./routes/apikeys');
 const videoRoutes = require('./routes/videos');
 const chatRoutes = require('./routes/chats');
 const planRoutes = require('./routes/plans');
+const dashboardRoutes = require('./routes/dashboard');
 
 const app = express();
 
@@ -71,6 +72,18 @@ const ensureSchema = async () => {
         ADD COLUMN IF NOT EXISTS quality TEXT,
         ADD COLUMN IF NOT EXISTS generated_code TEXT,
         ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'completed';
+
+      CREATE TABLE IF NOT EXISTS model_usage (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        session_id TEXT,
+        model TEXT,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_model_usage_user_id_created_at ON model_usage(user_id, created_at);
 
       CREATE TABLE IF NOT EXISTS chat_sessions (
         id SERIAL PRIMARY KEY,
@@ -152,6 +165,7 @@ app.use('/api/apikeys', apikeyRoutes);
 app.use('/api/videos', videoRoutes);
 app.use('/api/chats', chatRoutes);
 app.use('/api', planRoutes);
+app.use('/', dashboardRoutes);
 
 // 404 handler
 app.use((req, res) => {
@@ -180,7 +194,7 @@ const start = async () => {
     process.exit(1);
   }
 
-  app.listen(PORT, () => {
+  app.listen(PORT, '0.0.0.0', () => {
     console.log(`\n${'='.repeat(50)}`);
     console.log(`Manim SaaS Backend Server`);
     console.log(`${'='.repeat(50)}`);
@@ -188,6 +202,7 @@ const start = async () => {
     console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
     console.log(`Health check: http://localhost:${PORT}/health`);
     console.log(`API Base URL: http://localhost:${PORT}/api`);
+    console.log(`Dashboard: http://localhost:${PORT}/dashboard`);
     console.log(`${'='.repeat(50)}\n`);
   });
 };
