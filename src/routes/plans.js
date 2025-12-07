@@ -274,17 +274,22 @@ router.get('/plans/subscription/status', auth, async (req, res) => {
 // Cancel subscription (directs user to Google Play)
 router.post('/plans/subscription/cancel', auth, async (req, res) => {
   try {
-    // Get user's current subscription
-    const result = await pool.query(
-      `SELECT s.stripe_subscription_id, s.plan
-       FROM subscriptions s
-       WHERE s.user_id = $1 AND s.status = 'active'
-       ORDER BY s.updated_at DESC
-       LIMIT 1`,
+    // Check if user has an active subscription
+    const userResult = await pool.query(
+      `SELECT subscription_tier, subscription_status FROM users WHERE id = $1`,
       [req.user.userId]
     );
 
-    if (result.rows.length === 0) {
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const user = userResult.rows[0];
+    const hasActiveSubscription = user.subscription_tier &&
+                                   user.subscription_tier !== 'free' &&
+                                   user.subscription_status === 'active';
+
+    if (!hasActiveSubscription) {
       return res.status(404).json({ error: 'No active subscription found' });
     }
 
@@ -303,7 +308,7 @@ router.post('/plans/subscription/cancel', auth, async (req, res) => {
     });
   } catch (error) {
     console.error('Cancel subscription error:', error);
-    res.status(500).json({ error: 'Server error' });
+    res.status(500).json({ error: 'Server error', details: error.message });
   }
 });
 
