@@ -194,7 +194,7 @@ const start = async () => {
     process.exit(1);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  app.listen(PORT, () => {
     console.log(`\n${'='.repeat(50)}`);
     console.log(`Manim SaaS Backend Server`);
     console.log(`${'='.repeat(50)}`);

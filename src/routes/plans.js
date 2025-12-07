@@ -222,17 +222,13 @@ router.get('/current-plan', auth, async (req, res) => {
 // Get subscription status
 router.get('/plans/subscription/status', auth, async (req, res) => {
   try {
-    const result = await pool.query(
-      `SELECT u.subscription_tier, u.subscription_status, s.stripe_subscription_id, s.status as sub_status, s.updated_at
-       FROM users u
-       LEFT JOIN subscriptions s ON u.id = s.user_id
-       WHERE u.id = $1
-       ORDER BY s.updated_at DESC
-       LIMIT 1`,
+    // First check if user exists
+    const userResult = await pool.query(
+      `SELECT subscription_tier, subscription_status FROM users WHERE id = $1`,
       [req.user.userId]
     );
 
-    if (result.rows.length === 0) {
+    if (userResult.rows.length === 0) {
       return res.json({
         hasSubscription: false,
         tier: 'free',
@@ -240,20 +236,38 @@ router.get('/plans/subscription/status', auth, async (req, res) => {
       });
     }
 
-    const data = result.rows[0];
-    const hasActiveSubscription = data.subscription_tier && data.subscription_tier !== 'free';
+    const user = userResult.rows[0];
+
+    // Try to get subscription record (if subscriptions table exists)
+    let subscriptionData = null;
+    try {
+      const subResult = await pool.query(
+        `SELECT stripe_subscription_id, status, created_at
+         FROM subscriptions
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [req.user.userId]
+      );
+      subscriptionData = subResult.rows[0] || null;
+    } catch (subError) {
+      // Subscriptions table might not exist or might have different schema
+      console.log('Could not query subscriptions table:', subError.message);
+    }
+
+    const hasActiveSubscription = user.subscription_tier && user.subscription_tier !== 'free';
 
     res.json({
       hasSubscription: hasActiveSubscription,
-      tier: normalizeTier(data.subscription_tier),
-      status: data.subscription_status || data.sub_status || 'none',
-      subscriptionId: data.stripe_subscription_id,
-      updatedAt: data.updated_at,
+      tier: normalizeTier(user.subscription_tier),
+      status: user.subscription_status || subscriptionData?.status || 'none',
+      subscriptionId: subscriptionData?.stripe_subscription_id || null,
+      updatedAt: subscriptionData?.updated_at || null,
       manageUrl: 'https://play.google.com/store/account/subscriptions',
     });
   } catch (error) {
     console.error('Get subscription status error:', error);
-    res.status(500).json({ error: 'Server error' });
+    res.status(500).json({ error: 'Server error', details: error.message });
   }
 });
 

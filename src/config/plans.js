@@ -81,14 +81,14 @@ const MODELS = [
   {
     value: 'gemini-3-pro',
     label: 'Gemini 3 Pro',
-    description: 'Nov 18, 2025 ✅',
+    description: 'Current',
     apiModel: 'gemini-3-pro-preview',
     requiredPlan: 'pro',
   },
   {
     value: 'gpt-5.1',
     label: 'GPT-5.1',
-    description: 'Nov 13, 2025 ✅',
+    description: 'Current',
     apiModel: 'gpt-5.1-chat-latest',
     requiredPlan: 'pro',
   },
