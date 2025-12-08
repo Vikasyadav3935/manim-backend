@@ -14,7 +14,7 @@ NC='\033[0m' # No Color
 # Configuration
 EC2_HOST="47.129.34.212"
 EC2_USER="ubuntu"
-SSH_KEY="manimotion.pem"  # Adjust path if needed
+SSH_KEY="/Users/vikasyadav/manimotion.pem"
 REMOTE_DIR="/home/ubuntu/manim-backend"
 
 echo -e "${BLUE}🚀 Starting deployment...${NC}\n"
