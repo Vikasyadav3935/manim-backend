@@ -3,22 +3,68 @@ const router = express.Router();
 const pool = require('../config/database');
 const { normalizeTier } = require('../config/plans');
 
-// Get all database data for dashboard
-router.get('/api/dashboard/data', async (req, res) => {
+// Simple authentication middleware
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@manim.com';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
+
+// Session store (in-memory for simplicity - use Redis in production)
+const sessions = new Map();
+
+// Authentication middleware
+const requireAuth = (req, res, next) => {
+  const sessionId = req.headers['x-session-id'] || req.query.sessionId;
+
+  if (!sessionId || !sessions.has(sessionId)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  next();
+};
+
+// Login endpoint
+router.post('/api/dashboard/login', (req, res) => {
+  const { email, password } = req.body;
+
+  if (email === ADMIN_EMAIL && password === ADMIN_PASSWORD) {
+    const sessionId = Math.random().toString(36).substring(2) + Date.now().toString(36);
+    sessions.set(sessionId, { email, loginTime: Date.now() });
+
+    // Auto-expire session after 24 hours
+    setTimeout(() => sessions.delete(sessionId), 24 * 60 * 60 * 1000);
+
+    res.json({ sessionId, success: true });
+  } else {
+    res.status(401).json({ error: 'Invalid credentials' });
+  }
+});
+
+// Logout endpoint
+router.post('/api/dashboard/logout', (req, res) => {
+  const sessionId = req.headers['x-session-id'] || req.body.sessionId;
+  if (sessionId) {
+    sessions.delete(sessionId);
+  }
+  res.json({ success: true });
+});
+
+// Get all database data for dashboard (now protected)
+router.get('/api/dashboard/data', requireAuth, async (req, res) => {
   try {
-    // Fetch data from all tables
-    const [users, usage, subscriptions, modelUsage] = await Promise.all([
+    // Fetch data from all tables including content_reports
+    const [users, usage, subscriptions, modelUsage, contentReports] = await Promise.all([
       pool.query('SELECT * FROM users ORDER BY created_at DESC'),
       pool.query('SELECT * FROM usage ORDER BY created_at DESC LIMIT 100'),
       pool.query('SELECT * FROM subscriptions ORDER BY created_at DESC'),
-      pool.query('SELECT * FROM model_usage ORDER BY created_at DESC LIMIT 200')
+      pool.query('SELECT * FROM model_usage ORDER BY created_at DESC LIMIT 200'),
+      pool.query('SELECT * FROM content_reports ORDER BY created_at DESC').catch(() => ({ rows: [] }))
     ]);
 
     res.json({
       users: users.rows,
       usage: usage.rows,
       subscriptions: mergeSubscriptions(subscriptions.rows, users.rows),
-      modelUsage: modelUsage.rows
+      modelUsage: modelUsage.rows,
+      contentReports: contentReports.rows
     });
   } catch (error) {
     console.error('Error fetching dashboard data:', error);
@@ -68,8 +114,159 @@ const mergeSubscriptions = (subscriptionRows, userRows) => {
   });
 };
 
+// Serve the login page
+router.get('/dashboard/login', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dashboard Login</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .login-container {
+            background: white;
+            padding: 40px;
+            border-radius: 10px;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.2);
+            width: 100%;
+            max-width: 400px;
+        }
+
+        h1 {
+            color: #667eea;
+            text-align: center;
+            margin-bottom: 30px;
+        }
+
+        .form-group {
+            margin-bottom: 20px;
+        }
+
+        label {
+            display: block;
+            color: #333;
+            margin-bottom: 8px;
+            font-weight: 500;
+        }
+
+        input {
+            width: 100%;
+            padding: 12px;
+            border: 2px solid #ddd;
+            border-radius: 5px;
+            font-size: 16px;
+            transition: border-color 0.3s;
+        }
+
+        input:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+
+        button {
+            width: 100%;
+            padding: 12px;
+            background: #667eea;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: background 0.3s;
+        }
+
+        button:hover {
+            background: #5568d3;
+        }
+
+        .error {
+            background: #ff4444;
+            color: white;
+            padding: 12px;
+            border-radius: 5px;
+            margin-bottom: 20px;
+            text-align: center;
+            display: none;
+        }
+
+        .error.show {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+    <div class="login-container">
+        <h1>Dashboard Login</h1>
+        <div class="error" id="error"></div>
+        <form id="loginForm">
+            <div class="form-group">
+                <label for="email">Email</label>
+                <input type="email" id="email" name="email" required autocomplete="username">
+            </div>
+            <div class="form-group">
+                <label for="password">Password</label>
+                <input type="password" id="password" name="password" required autocomplete="current-password">
+            </div>
+            <button type="submit">Login</button>
+        </form>
+    </div>
+
+    <script>
+        document.getElementById('loginForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+
+            const email = document.getElementById('email').value;
+            const password = document.getElementById('password').value;
+            const errorDiv = document.getElementById('error');
+
+            try {
+                const response = await fetch('/api/dashboard/login', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({ email, password })
+                });
+
+                const data = await response.json();
+
+                if (response.ok && data.sessionId) {
+                    localStorage.setItem('dashboardSessionId', data.sessionId);
+                    window.location.href = '/dashboard';
+                } else {
+                    errorDiv.textContent = data.error || 'Invalid credentials';
+                    errorDiv.classList.add('show');
+                }
+            } catch (error) {
+                errorDiv.textContent = 'Login failed. Please try again.';
+                errorDiv.classList.add('show');
+            }
+        });
+    </script>
+</body>
+</html>
+  `);
+});
+
 // Serve the dashboard HTML page
-router.get('/dashboard', (req, res) => {
+router.get('/dashboard', requireAuth, (req, res) => {
   res.send(`
 <!DOCTYPE html>
 <html lang="en">
@@ -235,11 +432,52 @@ router.get('/dashboard', (req, res) => {
             background: #2196f3;
             color: white;
         }
+
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 30px;
+        }
+
+        .logout-btn {
+            background: #f44336;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 0.9em;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+            transition: all 0.3s ease;
+        }
+
+        .logout-btn:hover {
+            background: #d32f2f;
+        }
+
+        .badge-pending {
+            background: #ff9800;
+            color: white;
+        }
+
+        .badge-reviewed {
+            background: #2196f3;
+            color: white;
+        }
+
+        .badge-resolved {
+            background: #4caf50;
+            color: white;
+        }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>Database Dashboard</h1>
+        <div class="header">
+            <h1>Database Dashboard</h1>
+            <button class="logout-btn" onclick="logout()">Logout</button>
+        </div>
 
         <button class="refresh-btn" onclick="loadData()">Refresh Data</button>
 
@@ -259,6 +497,10 @@ router.get('/dashboard', (req, res) => {
             <div class="stat-card">
                 <div class="stat-number" id="totalSubscriptions">0</div>
                 <div class="stat-label">Subscriptions</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-number" id="totalReports">0</div>
+                <div class="stat-label">Content Reports</div>
             </div>
         </div>
 
@@ -281,9 +523,34 @@ router.get('/dashboard', (req, res) => {
             <h2>Recent Usage (Last 100)</h2>
             <div id="usageTable"></div>
         </div>
+
+        <div class="section">
+            <h2>Content Reports</h2>
+            <div id="contentReportsTable"></div>
+        </div>
     </div>
 
     <script>
+        // Check authentication on load
+        const sessionId = localStorage.getItem('dashboardSessionId');
+        if (!sessionId) {
+            window.location.href = '/dashboard/login';
+        }
+
+        function logout() {
+            fetch('/api/dashboard/logout', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Session-Id': sessionId
+                },
+                body: JSON.stringify({ sessionId })
+            }).finally(() => {
+                localStorage.removeItem('dashboardSessionId');
+                window.location.href = '/dashboard/login';
+            });
+        }
+
         function formatDate(dateString) {
             if (!dateString) return 'N/A';
             const date = new Date(dateString);
@@ -320,6 +587,16 @@ router.get('/dashboard', (req, res) => {
                         } else {
                             value = '<span class="badge badge-free">FREE</span>';
                         }
+                    } else if (col.format === 'status') {
+                        if (value === 'pending') {
+                            value = '<span class="badge badge-pending">Pending</span>';
+                        } else if (value === 'reviewed') {
+                            value = '<span class="badge badge-reviewed">Reviewed</span>';
+                        } else if (value === 'resolved') {
+                            value = '<span class="badge badge-resolved">Resolved</span>';
+                        } else {
+                            value = value || 'N/A';
+                        }
                     } else if (col.format === 'truncate') {
                         value = value ? value.substring(0, 50) + '...' : 'N/A';
                     } else if (value === null || value === undefined) {
@@ -337,7 +614,18 @@ router.get('/dashboard', (req, res) => {
 
         async function loadData() {
             try {
-                const response = await fetch('/api/dashboard/data');
+                const response = await fetch('/api/dashboard/data', {
+                    headers: {
+                        'X-Session-Id': sessionId
+                    }
+                });
+
+                if (response.status === 401) {
+                    localStorage.removeItem('dashboardSessionId');
+                    window.location.href = '/dashboard/login';
+                    return;
+                }
+
                 if (!response.ok) throw new Error('Failed to fetch data');
 
                 const data = await response.json();
@@ -345,12 +633,14 @@ router.get('/dashboard', (req, res) => {
                 const modelUsage = data.modelUsage || [];
                 const usage = data.usage || [];
                 const subscriptions = data.subscriptions || [];
+                const contentReports = data.contentReports || [];
 
                 // Update stats
                 document.getElementById('totalUsers').textContent = users.length;
                 document.getElementById('totalModelUsage').textContent = modelUsage.length;
                 document.getElementById('totalUsage').textContent = usage.length;
                 document.getElementById('totalSubscriptions').textContent = subscriptions.length;
+                document.getElementById('totalReports').textContent = contentReports.length;
 
                 // Users table
                 document.getElementById('usersTable').innerHTML = createTable(users, [
@@ -396,6 +686,19 @@ router.get('/dashboard', (req, res) => {
                     { key: 'status', label: 'Status' },
                     { key: 'quality', label: 'Quality' },
                     { key: 'created_at', label: 'Created At', format: 'date' }
+                ]);
+
+                // Content Reports table
+                document.getElementById('contentReportsTable').innerHTML = createTable(contentReports, [
+                    { key: 'id', label: 'ID' },
+                    { key: 'user_id', label: 'User ID' },
+                    { key: 'content_id', label: 'Content ID', format: 'truncate' },
+                    { key: 'content_type', label: 'Type' },
+                    { key: 'reason', label: 'Reason' },
+                    { key: 'details', label: 'Details', format: 'truncate' },
+                    { key: 'status', label: 'Status', format: 'status' },
+                    { key: 'created_at', label: 'Reported At', format: 'date' },
+                    { key: 'reviewed_at', label: 'Reviewed At', format: 'date' }
                 ]);
 
             } catch (error) {
