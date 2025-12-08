@@ -10,6 +10,7 @@ const videoRoutes = require('./routes/videos');
 const chatRoutes = require('./routes/chats');
 const planRoutes = require('./routes/plans');
 const dashboardRoutes = require('./routes/dashboard');
+const reportRoutes = require('./routes/reports');
 
 const app = express();
 
@@ -165,6 +166,7 @@ app.use('/api/apikeys', apikeyRoutes);
 app.use('/api/videos', videoRoutes);
 app.use('/api/chats', chatRoutes);
 app.use('/api', planRoutes);
+app.use('/api', reportRoutes);
 app.use('/', dashboardRoutes);
 
 // 404 handler
