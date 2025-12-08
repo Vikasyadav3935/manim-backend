@@ -10,12 +10,23 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 // Session store (in-memory for simplicity - use Redis in production)
 const sessions = new Map();
 
-// Authentication middleware
+// Authentication middleware for API endpoints
 const requireAuth = (req, res, next) => {
   const sessionId = req.headers['x-session-id'] || req.query.sessionId;
 
   if (!sessionId || !sessions.has(sessionId)) {
     return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  next();
+};
+
+// Authentication middleware for HTML pages (redirects to login)
+const requireAuthPage = (req, res, next) => {
+  const sessionId = req.query.sessionId;
+
+  if (!sessionId || !sessions.has(sessionId)) {
+    return res.redirect('/dashboard/login');
   }
 
   next();
@@ -249,7 +260,7 @@ router.get('/dashboard/login', (req, res) => {
 
                 if (response.ok && data.sessionId) {
                     localStorage.setItem('dashboardSessionId', data.sessionId);
-                    window.location.href = '/dashboard';
+                    window.location.href = '/dashboard?sessionId=' + data.sessionId;
                 } else {
                     errorDiv.textContent = data.error || 'Invalid credentials';
                     errorDiv.classList.add('show');
@@ -266,7 +277,7 @@ router.get('/dashboard/login', (req, res) => {
 });
 
 // Serve the dashboard HTML page
-router.get('/dashboard', requireAuth, (req, res) => {
+router.get('/dashboard', requireAuthPage, (req, res) => {
   res.send(`
 <!DOCTYPE html>
 <html lang="en">
@@ -532,9 +543,14 @@ router.get('/dashboard', requireAuth, (req, res) => {
 
     <script>
         // Check authentication on load
-        const sessionId = localStorage.getItem('dashboardSessionId');
+        const urlParams = new URLSearchParams(window.location.search);
+        let sessionId = urlParams.get('sessionId') || localStorage.getItem('dashboardSessionId');
+
         if (!sessionId) {
             window.location.href = '/dashboard/login';
+        } else {
+            // Store in localStorage for API calls
+            localStorage.setItem('dashboardSessionId', sessionId);
         }
 
         function logout() {
