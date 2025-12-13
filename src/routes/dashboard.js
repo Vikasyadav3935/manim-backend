@@ -1,7 +1,6 @@
 const express = require('express');
 const router = express.Router();
 const pool = require('../config/database');
-const { normalizeTier } = require('../config/plans');
 
 // Simple authentication middleware
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@manim.com';
@@ -73,7 +72,7 @@ router.get('/api/dashboard/data', requireAuth, async (req, res) => {
     res.json({
       users: users.rows,
       usage: usage.rows,
-      subscriptions: mergeSubscriptions(subscriptions.rows, users.rows),
+      subscriptions: subscriptions.rows,
       modelUsage: modelUsage.rows,
       contentReports: contentReports.rows
     });
@@ -82,48 +81,6 @@ router.get('/api/dashboard/data', requireAuth, async (req, res) => {
     res.status(500).json({ error: 'Failed to fetch data' });
   }
 });
-
-const mergeSubscriptions = (subscriptionRows, userRows) => {
-  const usersById = new Map(userRows.map(user => [user.id, user]));
-
-  const normalizedSubscriptions = subscriptionRows.map(sub => {
-    const user = usersById.get(sub.user_id);
-    return {
-      ...sub,
-      email: user?.email || null,
-      subscription_tier: user?.subscription_tier || sub.plan,
-      source: 'record'
-    };
-  });
-
-  const hasSubscription = new Set(
-    normalizedSubscriptions.map(sub => sub.user_id)
-  );
-
-  const derivedSubscriptions = userRows
-    .filter(user => {
-      const tier = normalizeTier(user.subscription_tier);
-      return !hasSubscription.has(user.id) && tier !== 'free';
-    })
-    .map(user => ({
-      id: `user-${user.id}`,
-      user_id: user.id,
-      email: user.email,
-      plan: user.subscription_tier,
-      status: user.subscription_status || 'active',
-      stripe_subscription_id: user.stripe_subscription_id || null,
-      created_at: user.created_at,
-      updated_at: user.updated_at,
-      subscription_tier: user.subscription_tier,
-      source: 'derived'
-    }));
-
-  return [...normalizedSubscriptions, ...derivedSubscriptions].sort((a, b) => {
-    const aTime = a.created_at ? new Date(a.created_at).getTime() : 0;
-    const bTime = b.created_at ? new Date(b.created_at).getTime() : 0;
-    return bTime - aTime;
-  });
-};
 
 // Serve the login page
 router.get('/dashboard/login', (req, res) => {
@@ -672,10 +629,8 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                 document.getElementById('subscriptionsTable').innerHTML = createTable(subscriptions, [
                     { key: 'id', label: 'ID' },
                     { key: 'user_id', label: 'User ID' },
-                    { key: 'email', label: 'Email' },
                     { key: 'plan', label: 'Plan', format: 'plan' },
                     { key: 'status', label: 'Status' },
-                    { key: 'source', label: 'Source' },
                     { key: 'stripe_subscription_id', label: 'Stripe Sub ID', format: 'truncate' },
                     { key: 'created_at', label: 'Created', format: 'date' },
                     { key: 'updated_at', label: 'Updated', format: 'date' }
