@@ -1,23 +1,66 @@
 const { google } = require('googleapis');
 
+const DEV_MODE_ALLOWED = process.env.ALLOW_PLAY_DEV_MODE === 'true' || process.env.NODE_ENV === 'development';
+
+const normalizePrivateKey = raw => {
+  if (!raw) return null;
+  const cleaned = raw.trim();
+  const withNewlines = cleaned.replace(/\\n/g, '\n');
+
+  // If it already looks like a PEM, return it.
+  if (withNewlines.includes('BEGIN PRIVATE KEY')) {
+    return withNewlines;
+  }
+
+  // Try base64-decoded content (some hosts require base64 env storage).
+  try {
+    const decoded = Buffer.from(cleaned, 'base64').toString('utf8');
+    if (decoded.includes('BEGIN PRIVATE KEY')) {
+      return decoded;
+    }
+  } catch (err) {
+    // Ignore and fall through
+  }
+
+  return withNewlines;
+};
+
 class GooglePlayService {
   constructor() {
     this.androidPublisher = null;
-    this.packageName = process.env.ANDROID_PACKAGE_NAME || 'com.yourapp.manimmobilebare';
+    this.packageName = process.env.ANDROID_PACKAGE_NAME || '';
   }
 
   async initialize() {
     try {
+      if (!this.packageName) {
+        const message = '[GooglePlay] ANDROID_PACKAGE_NAME is not configured.';
+        if (DEV_MODE_ALLOWED) {
+          console.warn(`${message} Running in dev mode, skipping real verification.`);
+          return false;
+        }
+        throw new Error(`${message} Set ANDROID_PACKAGE_NAME or ALLOW_PLAY_DEV_MODE=true for local dev.`);
+      }
+
       // Check if service account credentials are configured
       if (!process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || !process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY) {
-        console.warn('[GooglePlay] Service account credentials not configured. Skipping real verification.');
-        return false;
+        const message = '[GooglePlay] Service account credentials not configured.';
+        if (DEV_MODE_ALLOWED) {
+          console.warn(`${message} Running in dev mode, skipping real verification.`);
+          return false;
+        }
+        throw new Error(`${message} Set GOOGLE_SERVICE_ACCOUNT_EMAIL/GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY or ALLOW_PLAY_DEV_MODE=true for local dev.`);
+      }
+
+      const privateKey = normalizePrivateKey(process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY);
+      if (!privateKey.includes('BEGIN PRIVATE KEY')) {
+        throw new Error('[GooglePlay] Service account private key is invalid or not PEM formatted.');
       }
 
       const auth = new google.auth.GoogleAuth({
         credentials: {
           client_email: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
-          private_key: process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY.replace(/\\n/g, '\n'),
+          private_key: privateKey,
         },
         scopes: ['https://www.googleapis.com/auth/androidpublisher'],
       });
@@ -31,6 +74,11 @@ class GooglePlayService {
       return true;
     } catch (error) {
       console.error('[GooglePlay] Initialization error:', error.message);
+      if (error.code === 'ERR_OSSL_UNSUPPORTED' || /DECODER routines::unsupported/i.test(error.message)) {
+        console.error(
+          '[GooglePlay] Private key could not be parsed. Ensure the env value is PEM-formatted with \\n escapes, or provide a base64-encoded key.'
+        );
+      }
       return false;
     }
   }
@@ -40,7 +88,7 @@ class GooglePlayService {
       if (!this.androidPublisher) {
         const initialized = await this.initialize();
         if (!initialized) {
-          // If not configured, accept the purchase (dev mode)
+          // If not configured and dev mode allowed, accept the purchase (dev mode)
           console.warn('[GooglePlay] Running in development mode - accepting purchase without verification');
           return {
             valid: true,
