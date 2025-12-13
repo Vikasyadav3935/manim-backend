@@ -120,6 +120,11 @@ const ensureSchema = async () => {
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
+      ALTER TABLE subscriptions
+        ADD COLUMN IF NOT EXISTS plan TEXT,
+        ADD COLUMN IF NOT EXISTS status TEXT,
+        ADD COLUMN IF NOT EXISTS stripe_subscription_id TEXT,
+        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
       ALTER TABLE chat_sessions
         ADD COLUMN IF NOT EXISTS last_activity TIMESTAMPTZ DEFAULT NOW();
 
