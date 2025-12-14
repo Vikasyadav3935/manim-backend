@@ -13,6 +13,30 @@ const dashboardRoutes = require('./routes/dashboard');
 const reportRoutes = require('./routes/reports');
 
 const app = express();
+app.disable('x-powered-by');
+
+// Basic request hardening: quickly drop common scanner/probing paths
+const BLOCKED_PATHS = [
+  /\.git/i,
+  /\.env/i,
+  /info\.php/i,
+  /server-status/i,
+  /\/config(\.|\/|$)/i,
+  /\/wp-/i,
+  /\/magento/i,
+  /\/cfide/i,
+  /\/dana-/i,
+  /\/owa\//i,
+  /\/phpmyadmin/i,
+];
+
+app.use((req, res, next) => {
+  const path = req.path.toLowerCase();
+  if (BLOCKED_PATHS.some(pattern => pattern.test(path))) {
+    return res.status(404).json({ error: 'Not Found' });
+  }
+  next();
+});
 
 const ensureSchema = async () => {
   if (process.env.SKIP_SCHEMA_INIT === 'true') {

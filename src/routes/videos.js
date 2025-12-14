@@ -90,6 +90,7 @@ router.post('/generate', auth, async (req, res) => {
       session_id,
       quality = '480p',
       model = 'claude-sonnet-4-5',
+      mode = 'landscape',
       substype,
     } = req.body;
 
@@ -151,6 +152,11 @@ router.post('/generate', auth, async (req, res) => {
         message: 'Upgrade to Pro to use this model.',
       });
     }
+
+    const allowedModes = ['landscape', 'portrait'];
+    const selectedMode = allowedModes.includes((mode || '').toLowerCase())
+      ? mode.toLowerCase()
+      : 'landscape';
 
     // Session management
     let currentSessionId = session_id;
@@ -269,6 +275,7 @@ router.post('/generate', auth, async (req, res) => {
         user_id: req.user.userId,
         quality: selectedQuality,
         model: getApiModelName(selectedModel),
+        mode: selectedMode,
         conversation_history: conversationHistory,
         substype: effectiveSubtype
       };
@@ -396,6 +403,7 @@ router.post('/generate', auth, async (req, res) => {
         status_url: finalData.status_url,
         quality: selectedQuality,
         model: selectedModel,
+        mode: selectedMode,
         usage: {
           current: usageCount + 1,
           limit: monthlyLimit,
