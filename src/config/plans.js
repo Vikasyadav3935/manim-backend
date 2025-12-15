@@ -34,7 +34,17 @@ const PLANS = [
       'Export to MP4 & GIF',
     ],
     allowedQualities: ['480p', '720p', '1080p', '4k'],
-    allowedModels: ['claude-sonnet-4-5', 'claude-opus-4-5', 'gemini-3-pro', 'gpt-5.1'],
+    allowedModels: [
+      'claude-sonnet-4-5',
+      'claude-opus-4-5',
+      // Gemini (accept both legacy and current IDs)
+      'gemini-3-pro',
+      'gemini-3-pro-preview',
+      // OpenAI (accept both legacy and current IDs)
+      'gpt-5.1',
+      'gpt-5.1-chat-latest',
+      'gpt-5.2-pro',
+    ],
   },
 ];
 
@@ -79,17 +89,15 @@ const MODELS = [
     requiredPlan: 'pro',
   },
   {
-    value: 'gemini-3-pro',
-    label: 'Gemini 3 Pro',
+    value: 'gemini-3-pro-preview',
+    label: 'Gemini 3 Pro Preview',
     description: 'Current',
-    apiModel: 'gemini-3-pro-preview',
     requiredPlan: 'pro',
   },
   {
-    value: 'gpt-5.1',
-    label: 'GPT-5.1',
+    value: 'gpt-5.2-pro',
+    label: 'GPT-5.2 Pro',
     description: 'Current',
-    apiModel: 'gpt-5.1-chat-latest',
     requiredPlan: 'pro',
   },
 ];
