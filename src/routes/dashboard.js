@@ -70,7 +70,7 @@ router.get('/api/dashboard/data', requireAuth, async (req, res) => {
     ]);
 
     res.json({
-      users: users.rows,
+      users: users.rows.map(({ password, ...rest }) => rest),
       usage: usage.rows,
       subscriptions: subscriptions.rows,
       modelUsage: modelUsage.rows,
@@ -455,6 +455,10 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                 <div class="stat-label">Total Users</div>
             </div>
             <div class="stat-card">
+                <div class="stat-number" id="paidAccessUsers">0</div>
+                <div class="stat-label">Paid Access</div>
+            </div>
+            <div class="stat-card">
                 <div class="stat-number" id="totalModelUsage">0</div>
                 <div class="stat-label">Token Records</div>
             </div>
@@ -544,7 +548,7 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
             data.forEach(row => {
                 html += '<tr>';
                 columns.forEach(col => {
-                    let value = row[col.key];
+                    let value = typeof col.get === 'function' ? col.get(row) : row[col.key];
 
                     if (col.format === 'date') {
                         value = formatDate(value);
@@ -553,12 +557,32 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                             '<span class="badge badge-active">Active</span>' :
                             '<span class="badge badge-inactive">Inactive</span>';
                     } else if (col.format === 'plan') {
-                        if (value === 'pro') {
+                        const plan = (value || '').toString().toLowerCase();
+                        if (plan === 'pro') {
                             value = '<span class="badge badge-pro">PRO</span>';
-                        } else if (value === 'ultra') {
+                        } else if (plan === 'ultra') {
                             value = '<span class="badge badge-ultra">ULTRA</span>';
                         } else {
                             value = '<span class="badge badge-free">FREE</span>';
+                        }
+                    } else if (col.format === 'subscriptionStatus') {
+                        const status = (value || '').toString().toLowerCase();
+                        if (!status || status === 'none') {
+                            value = '<span class="badge badge-free">None</span>';
+                        } else if (status === 'active') {
+                            value = '<span class="badge badge-active">Active</span>';
+                        } else if (status === 'canceled' || status === 'cancelled') {
+                            value = '<span class="badge badge-pending">Canceled</span>';
+                        } else if (status === 'expired') {
+                            value = '<span class="badge badge-inactive">Expired</span>';
+                        } else if (status === 'revoked') {
+                            value = '<span class="badge badge-inactive">Revoked</span>';
+                        } else if (status === 'on_hold') {
+                            value = '<span class="badge badge-pending">On Hold</span>';
+                        } else if (status === 'in_grace_period') {
+                            value = '<span class="badge badge-pending">Grace</span>';
+                        } else {
+                            value = status;
                         }
                     } else if (col.format === 'status') {
                         if (value === 'pending') {
@@ -610,6 +634,19 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
 
                 // Update stats
                 document.getElementById('totalUsers').textContent = users.length;
+                const nowMs = Date.now();
+                const paidAccessUsers = users.filter(user => {
+                    const tier = (user.subscription_tier || 'free').toString().toLowerCase();
+                    const status = (user.subscription_status || '').toString().toLowerCase();
+                    if (!tier || tier === 'free') return false;
+                    if (status === 'revoked' || status === 'expired') return false;
+                    const expiresAtMs = user.subscription_expires_at
+                        ? new Date(user.subscription_expires_at).getTime()
+                        : null;
+                    if (expiresAtMs && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs) return false;
+                    return true;
+                });
+                document.getElementById('paidAccessUsers').textContent = paidAccessUsers.length;
                 document.getElementById('totalModelUsage').textContent = modelUsage.length;
                 document.getElementById('totalUsage').textContent = usage.length;
                 document.getElementById('totalSubscriptions').textContent = subscriptions.length;
@@ -621,7 +658,11 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                     { key: 'email', label: 'Email' },
                     { key: 'name', label: 'Name' },
                     { key: 'subscription_tier', label: 'Subscription', format: 'plan' },
-                    { key: 'subscription_status', label: 'Status' },
+                    { key: 'subscription_status', label: 'Status', format: 'subscriptionStatus' },
+                    { key: 'subscription_started_at', label: 'Started', format: 'date' },
+                    { key: 'subscription_expires_at', label: 'Expires', format: 'date' },
+                    { key: 'subscription_cancelled_at', label: 'Canceled', format: 'date' },
+                    { key: 'subscription_product_id', label: 'Product', format: 'truncate' },
                     { key: 'created_at', label: 'Created At', format: 'date' }
                 ]);
 
@@ -629,9 +670,14 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                 document.getElementById('subscriptionsTable').innerHTML = createTable(subscriptions, [
                     { key: 'id', label: 'ID' },
                     { key: 'user_id', label: 'User ID' },
-                    { key: 'plan', label: 'Plan', format: 'plan' },
-                    { key: 'status', label: 'Status' },
-                    { key: 'stripe_subscription_id', label: 'Stripe Sub ID', format: 'truncate' },
+                    { key: 'plan', label: 'Plan', format: 'plan', get: (row) => row.plan || row.plan_name },
+                    { key: 'status', label: 'Status', format: 'subscriptionStatus' },
+                    { key: 'product_id', label: 'Product', format: 'truncate' },
+                    { key: 'order_id', label: 'Order ID', format: 'truncate', get: (row) => row.order_id || row.stripe_subscription_id },
+                    { key: 'purchase_token', label: 'Token', format: 'truncate' },
+                    { key: 'start_at', label: 'Start', format: 'date', get: (row) => row.start_at || row.current_period_start || row.created_at },
+                    { key: 'expires_at', label: 'Expires', format: 'date', get: (row) => row.expires_at || row.current_period_end },
+                    { key: 'canceled_at', label: 'Canceled', format: 'date' },
                     { key: 'created_at', label: 'Created', format: 'date' },
                     { key: 'updated_at', label: 'Updated', format: 'date' }
                 ]);
