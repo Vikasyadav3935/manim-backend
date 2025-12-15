@@ -5,6 +5,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const pool = require('../config/database');
 const admin = require('../config/firebase');
+const { getUserPlanContext } = require('../services/subscriptionService');
 
 const router = express.Router();
 const GOOGLE_TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
@@ -144,6 +145,9 @@ router.get('/me', async (req, res) => {
     }
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    // Ensure subscription state is up to date (auto-expire if past expiry date).
+    await getUserPlanContext(decoded.userId);
 
     const result = await pool.query(
       'SELECT id, email, name, subscription_tier, subscription_status, avatar_url FROM users WHERE id = $1',

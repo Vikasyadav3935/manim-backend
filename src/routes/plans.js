@@ -2,6 +2,7 @@ const express = require('express');
 const auth = require('../middleware/auth');
 const pool = require('../config/database');
 const googlePlayService = require('../services/googlePlayService');
+const { getUserPlanContext } = require('../services/subscriptionService');
 
 const router = express.Router();
 const {
@@ -74,41 +75,107 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
 
     // Determine subscription status
     const subscriptionStatus = verification.isCanceled ? 'canceled' : 'active';
-    const expiresAt = new Date(verification.expiryTimeMillis);
+    const expiresAt = verification.expiryTimeMillis ? new Date(Number(verification.expiryTimeMillis)) : null;
+    const startedAt = verification.startTimeMillis ? new Date(Number(verification.startTimeMillis)) : new Date();
+    const canceledAt = verification.userCancellationTimeMillis
+      ? new Date(Number(verification.userCancellationTimeMillis))
+      : null;
+    const stripeSubscriptionId = verification.orderId || orderId || productId;
 
     // Update user subscription
     await pool.query(
       `UPDATE users
        SET subscription_tier = $1,
            subscription_status = $2,
+           subscription_started_at = $3,
+           subscription_expires_at = $4,
+           subscription_cancelled_at = $5,
+           subscription_product_id = $6,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3`,
-      [inferredPlan, subscriptionStatus, req.user.userId]
+       WHERE id = $7`,
+      [
+        inferredPlan,
+        subscriptionStatus,
+        startedAt,
+        expiresAt,
+        canceledAt,
+        productId,
+        req.user.userId,
+      ]
     );
 
     // Check if subscription already exists
-    const existingSub = await pool.query(
-      `SELECT id FROM subscriptions
-       WHERE user_id = $1 AND stripe_subscription_id = $2`,
-      [req.user.userId, verification.orderId || orderId || productId]
-    );
+    const existingSub = purchaseToken
+      ? await pool.query(
+          `SELECT id FROM subscriptions
+           WHERE user_id = $1 AND purchase_token = $2
+           LIMIT 1`,
+          [req.user.userId, purchaseToken]
+        )
+      : await pool.query(
+          `SELECT id FROM subscriptions
+           WHERE user_id = $1 AND stripe_subscription_id = $2
+           LIMIT 1`,
+          [req.user.userId, stripeSubscriptionId]
+        );
 
     if (existingSub.rows.length > 0) {
       // Update existing subscription
-      await pool.query(
-        `UPDATE subscriptions
-         SET status = $1,
-             plan = $2,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = $3`,
-        [subscriptionStatus, inferredPlan, existingSub.rows[0].id]
-      );
+	      await pool.query(
+	        `UPDATE subscriptions
+	         SET status = $1,
+	             plan = $2,
+	             stripe_subscription_id = $3,
+	             product_id = $4,
+	             purchase_token = $5,
+	             order_id = $6,
+	             start_at = $7,
+	             expires_at = $8,
+	             canceled_at = $9,
+	             updated_at = CURRENT_TIMESTAMP
+	         WHERE id = $10`,
+	        [
+	          subscriptionStatus,
+	          inferredPlan,
+	          stripeSubscriptionId,
+	          productId,
+          purchaseToken || null,
+          verification.orderId || orderId || null,
+          startedAt,
+	          expiresAt,
+	          canceledAt,
+	          existingSub.rows[0].id,
+	        ]
+	      );
     } else {
       // Insert new subscription
       await pool.query(
-        `INSERT INTO subscriptions (user_id, plan, status, stripe_subscription_id, updated_at)
-         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)`,
-        [req.user.userId, inferredPlan, subscriptionStatus, verification.orderId || orderId || productId]
+        `INSERT INTO subscriptions (
+           user_id,
+           plan,
+           status,
+           stripe_subscription_id,
+           product_id,
+           purchase_token,
+           order_id,
+           start_at,
+           expires_at,
+           canceled_at,
+           updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)`,
+        [
+          req.user.userId,
+          inferredPlan,
+          subscriptionStatus,
+          stripeSubscriptionId,
+          productId,
+          purchaseToken || null,
+          verification.orderId || orderId || null,
+          startedAt,
+          expiresAt,
+          canceledAt,
+        ]
       );
     }
 
@@ -121,7 +188,7 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
       success: true,
       plan: inferredPlan,
       status: subscriptionStatus,
-      expiresAt: expiresAt.toISOString(),
+      expiresAt: expiresAt ? expiresAt.toISOString() : null,
       autoRenewing: verification.autoRenewing,
       isCanceled: verification.isCanceled,
     });
@@ -134,12 +201,8 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
 // Get video quality options (with user's plan status)
 router.get('/video-qualities', auth, async (req, res) => {
   try {
-    const result = await pool.query(
-      'SELECT subscription_tier FROM users WHERE id = $1',
-      [req.user.userId]
-    );
-
-    const userPlan = normalizeTier(result.rows[0]?.subscription_tier);
+    const planContext = await getUserPlanContext(req.user.userId);
+    const userPlan = planContext?.tier || 'free';
     const userPlanLevel = getPlanLevel(userPlan);
 
     const qualitiesWithAccess = VIDEO_QUALITIES.map(quality => {
@@ -167,12 +230,8 @@ router.get('/video-qualities', auth, async (req, res) => {
 // Get model options (with user's plan status)
 router.get('/models', auth, async (req, res) => {
   try {
-    const result = await pool.query(
-      'SELECT subscription_tier FROM users WHERE id = $1',
-      [req.user.userId]
-    );
-
-    const userPlan = normalizeTier(result.rows[0]?.subscription_tier);
+    const planContext = await getUserPlanContext(req.user.userId);
+    const userPlan = planContext?.tier || 'free';
     const userPlanLevel = getPlanLevel(userPlan);
 
     const modelsWithAccess = MODELS.map(model => {
@@ -200,13 +259,8 @@ router.get('/models', auth, async (req, res) => {
 // Get user's current plan with limits
 router.get('/current-plan', auth, async (req, res) => {
   try {
-    const pool = require('../config/database');
-    const result = await pool.query(
-      'SELECT subscription_tier FROM users WHERE id = $1',
-      [req.user.userId]
-    );
-
-    const userPlan = normalizeTier(result.rows[0]?.subscription_tier);
+    const planContext = await getUserPlanContext(req.user.userId);
+    const userPlan = planContext?.tier || 'free';
     const planDetails = PLANS.find(p => p.id === userPlan) || PLANS[0];
 
     res.json({
@@ -222,27 +276,18 @@ router.get('/current-plan', auth, async (req, res) => {
 // Get subscription status
 router.get('/plans/subscription/status', auth, async (req, res) => {
   try {
-    // First check if user exists
-    const userResult = await pool.query(
-      `SELECT subscription_tier, subscription_status FROM users WHERE id = $1`,
-      [req.user.userId]
-    );
-
-    if (userResult.rows.length === 0) {
-      return res.json({
-        hasSubscription: false,
-        tier: 'free',
-        status: 'none',
-      });
+    const planContext = await getUserPlanContext(req.user.userId);
+    if (!planContext) {
+      return res.json({ hasSubscription: false, tier: 'free', status: 'none' });
     }
 
-    const user = userResult.rows[0];
+    const user = planContext.user;
 
     // Try to get subscription record (if subscriptions table exists)
     let subscriptionData = null;
     try {
       const subResult = await pool.query(
-        `SELECT stripe_subscription_id, status, created_at
+        `SELECT stripe_subscription_id, status, created_at, updated_at, expires_at, start_at
          FROM subscriptions
          WHERE user_id = $1
          ORDER BY created_at DESC
@@ -255,14 +300,18 @@ router.get('/plans/subscription/status', auth, async (req, res) => {
       console.log('Could not query subscriptions table:', subError.message);
     }
 
-    const hasActiveSubscription = user.subscription_tier && user.subscription_tier !== 'free';
+    const hasActiveSubscription = planContext.tier !== 'free';
+    const expiresAt = planContext.expiresAt || subscriptionData?.expires_at || null;
+    const startedAt = planContext.startedAt || subscriptionData?.start_at || null;
 
     res.json({
       hasSubscription: hasActiveSubscription,
-      tier: normalizeTier(user.subscription_tier),
+      tier: planContext.tier,
       status: user.subscription_status || subscriptionData?.status || 'none',
       subscriptionId: subscriptionData?.stripe_subscription_id || null,
       updatedAt: subscriptionData?.updated_at || null,
+      expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+      startedAt: startedAt ? new Date(startedAt).toISOString() : null,
       manageUrl: 'https://play.google.com/store/account/subscriptions',
     });
   } catch (error) {
@@ -274,20 +323,13 @@ router.get('/plans/subscription/status', auth, async (req, res) => {
 // Cancel subscription (directs user to Google Play)
 router.post('/plans/subscription/cancel', auth, async (req, res) => {
   try {
-    // Check if user has an active subscription
-    const userResult = await pool.query(
-      `SELECT subscription_tier, subscription_status FROM users WHERE id = $1`,
-      [req.user.userId]
-    );
-
-    if (userResult.rows.length === 0) {
+    const planContext = await getUserPlanContext(req.user.userId);
+    if (!planContext) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const user = userResult.rows[0];
-    const hasActiveSubscription = user.subscription_tier &&
-                                   user.subscription_tier !== 'free' &&
-                                   user.subscription_status === 'active';
+    const hasActiveSubscription =
+      planContext.tier !== 'free' && planContext.user.subscription_status === 'active';
 
     if (!hasActiveSubscription) {
       return res.status(404).json({ error: 'No active subscription found' });
@@ -362,76 +404,209 @@ router.post('/plans/google-play/webhook', async (req, res) => {
 
     console.log('[GooglePlay Webhook] Notification type:', notificationType);
 
-    // Verify the subscription
-    const verification = await googlePlayService.verifySubscription(subscriptionId, purchaseToken);
+    let verification = null;
+    try {
+      // Verify the subscription (best-effort; some notification types may still be handled without it)
+      verification = await googlePlayService.verifySubscription(subscriptionId, purchaseToken);
+    } catch (verifyError) {
+      console.error('[GooglePlay Webhook] Verification failed:', verifyError.message);
+    }
 
-    // Find the user with this subscription
-    const userResult = await pool.query(
-      `SELECT user_id FROM subscriptions WHERE stripe_subscription_id LIKE $1 LIMIT 1`,
-      [`%${verification.orderId}%`]
-    );
+    const lookupByToken = async () => {
+      try {
+        const byToken = await pool.query(
+          `SELECT user_id
+           FROM subscriptions
+           WHERE purchase_token = $1
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [purchaseToken]
+        );
+        return byToken.rows[0]?.user_id || null;
+      } catch (error) {
+        return null;
+      }
+    };
 
-    if (userResult.rows.length === 0) {
-      console.warn('[GooglePlay Webhook] User not found for orderId:', verification.orderId);
+    const lookupByOrderId = async (orderId) => {
+      if (!orderId) return null;
+      const base = orderId.split('..')[0] || orderId;
+      try {
+        const byOrder = await pool.query(
+          `SELECT user_id
+           FROM subscriptions
+           WHERE order_id = $1
+              OR stripe_subscription_id = $1
+              OR stripe_subscription_id LIKE $2
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [orderId, `%${base}%`]
+        );
+        return byOrder.rows[0]?.user_id || null;
+      } catch (error) {
+        return null;
+      }
+    };
+
+    // Find user for this subscription notification.
+    let userId = await lookupByToken();
+    if (!userId && verification?.orderId) {
+      userId = await lookupByOrderId(verification.orderId);
+    }
+
+    if (!userId) {
+      console.warn('[GooglePlay Webhook] User not found for purchaseToken:', purchaseToken);
       return res.status(200).json({ success: true }); // Still acknowledge
     }
 
-    const userId = userResult.rows[0].user_id;
+    const expiresAt = verification?.expiryTimeMillis
+      ? new Date(Number(verification.expiryTimeMillis))
+      : null;
+    const startedAt = verification?.startTimeMillis
+      ? new Date(Number(verification.startTimeMillis))
+      : null;
+    const canceledAt = verification?.userCancellationTimeMillis
+      ? new Date(Number(verification.userCancellationTimeMillis))
+      : null;
+
+    const updateSubscriptionRecord = async (status) => {
+      try {
+        const updated = await pool.query(
+          `UPDATE subscriptions
+           SET status = $1,
+               product_id = COALESCE(product_id, $2),
+               order_id = COALESCE(order_id, $3),
+               start_at = COALESCE(start_at, $4),
+               expires_at = COALESCE($5, expires_at),
+               canceled_at = COALESCE($6, canceled_at),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE user_id = $7
+             AND purchase_token = $8`,
+          [
+            status,
+            subscriptionId,
+            verification?.orderId || null,
+            startedAt,
+            expiresAt,
+            canceledAt,
+            userId,
+            purchaseToken,
+          ]
+        );
+
+        if (updated.rowCount > 0) return;
+
+        await pool.query(
+          `INSERT INTO subscriptions (
+             user_id,
+             plan,
+             status,
+             stripe_subscription_id,
+             product_id,
+             purchase_token,
+             order_id,
+             start_at,
+             expires_at,
+             canceled_at,
+             updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP)`,
+          [
+            userId,
+            'pro',
+            status,
+            verification?.orderId || subscriptionId,
+            subscriptionId,
+            purchaseToken,
+            verification?.orderId || null,
+            startedAt,
+            expiresAt,
+            canceledAt,
+          ]
+        );
+      } catch (error) {
+        console.error('[GooglePlay Webhook] Failed to update subscriptions table:', error.message);
+      }
+    };
 
     // Handle different notification types
     switch (notificationType) {
       case 3: // SUBSCRIPTION_CANCELED
         console.log('[GooglePlay Webhook] Subscription canceled for user:', userId);
         await pool.query(
-          `UPDATE users SET subscription_status = 'canceled' WHERE id = $1`,
-          [userId]
+          `UPDATE users
+           SET subscription_status = 'canceled',
+               subscription_expires_at = COALESCE($2, subscription_expires_at),
+               subscription_cancelled_at = COALESCE($3, subscription_cancelled_at),
+               subscription_product_id = COALESCE($4, subscription_product_id),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [userId, expiresAt, canceledAt, subscriptionId]
         );
-        await pool.query(
-          `UPDATE subscriptions SET status = 'canceled' WHERE user_id = $1`,
-          [userId]
-        );
+        await updateSubscriptionRecord('canceled');
         break;
 
       case 13: // SUBSCRIPTION_EXPIRED
         console.log('[GooglePlay Webhook] Subscription expired for user:', userId);
         await pool.query(
-          `UPDATE users SET subscription_tier = 'free', subscription_status = 'expired' WHERE id = $1`,
-          [userId]
+          `UPDATE users
+           SET subscription_tier = 'free',
+               subscription_status = 'expired',
+               subscription_expires_at = COALESCE($2, subscription_expires_at),
+               subscription_product_id = COALESCE($3, subscription_product_id),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [userId, expiresAt, subscriptionId]
         );
-        await pool.query(
-          `UPDATE subscriptions SET status = 'expired' WHERE user_id = $1`,
-          [userId]
-        );
+        await updateSubscriptionRecord('expired');
         break;
 
       case 2: // SUBSCRIPTION_RENEWED
       case 1: // SUBSCRIPTION_RECOVERED
       case 7: // SUBSCRIPTION_RESTARTED
-        console.log('[GooglePlay Webhook] Subscription renewed/recovered for user:', userId);
+      case 4: // SUBSCRIPTION_PURCHASED
+        console.log('[GooglePlay Webhook] Subscription active for user:', userId);
         await pool.query(
-          `UPDATE users SET subscription_status = 'active' WHERE id = $1`,
-          [userId]
+          `UPDATE users
+           SET subscription_tier = 'pro',
+               subscription_status = 'active',
+               subscription_started_at = COALESCE($2, subscription_started_at),
+               subscription_expires_at = COALESCE($3, subscription_expires_at),
+               subscription_cancelled_at = $4,
+               subscription_product_id = COALESCE($5, subscription_product_id),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [userId, startedAt, expiresAt, canceledAt, subscriptionId]
         );
-        await pool.query(
-          `UPDATE subscriptions SET status = 'active', updated_at = CURRENT_TIMESTAMP WHERE user_id = $1`,
-          [userId]
-        );
+        await updateSubscriptionRecord('active');
         break;
 
       case 12: // SUBSCRIPTION_REVOKED
         console.log('[GooglePlay Webhook] Subscription revoked for user:', userId);
         await pool.query(
-          `UPDATE users SET subscription_tier = 'free', subscription_status = 'revoked' WHERE id = $1`,
-          [userId]
+          `UPDATE users
+           SET subscription_tier = 'free',
+               subscription_status = 'revoked',
+               subscription_product_id = COALESCE($2, subscription_product_id),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [userId, subscriptionId]
         );
-        await pool.query(
-          `UPDATE subscriptions SET status = 'revoked' WHERE user_id = $1`,
-          [userId]
-        );
+        await updateSubscriptionRecord('revoked');
         break;
 
       default:
         console.log('[GooglePlay Webhook] Unhandled notification type:', notificationType);
+        if (expiresAt) {
+          await pool.query(
+            `UPDATE users
+             SET subscription_expires_at = COALESCE($2, subscription_expires_at),
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [userId, expiresAt]
+          );
+        }
+        await updateSubscriptionRecord(verification?.isCanceled ? 'canceled' : 'active');
     }
 
     res.status(200).json({ success: true });

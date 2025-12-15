@@ -3,6 +3,7 @@ const axios = require('axios');
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 const { v4: uuidv4 } = require('uuid');
+const { getUserPlanContext } = require('../services/subscriptionService');
 const {
   PLAN_LIMITS,
   PLANS,
@@ -105,21 +106,34 @@ router.post('/generate', auth, async (req, res) => {
     const selectedModel = ALL_VALID_MODELS.includes(model) ? model : 'claude-sonnet-4-5';
     const validSubtypes = ['free', 'pro'];
 
-    // Check user's subscription/usage limits
-    const usageResult = await pool.query(
-      'SELECT COUNT(*) as count FROM usage WHERE user_id = $1 AND created_at >= NOW() - INTERVAL \'1 month\'',
-      [req.user.userId]
-    );
-    const usageCount = parseInt(usageResult.rows[0].count);
+    const planContext = await getUserPlanContext(req.user.userId);
+    if (!planContext) {
+      return res.status(404).json({ error: 'User not found' });
+    }
 
-    // Get user's subscription tier
-    const userResult = await pool.query(
-      'SELECT subscription_tier FROM users WHERE id = $1',
-      [req.user.userId]
-    );
-
-    const subscriptionTier = normalizeTier(userResult.rows[0]?.subscription_tier);
+    const subscriptionTier = planContext.tier;
     const planDetails = PLANS.find(p => p.id === subscriptionTier) || PLANS[0];
+
+    // Check user's usage for the current billing month:
+    // - Pro: cycles from subscription_started_at
+    // - Free: cycles from user.created_at
+    const usageResult = planContext.cycleStart && planContext.cycleEnd
+      ? await pool.query(
+          `SELECT COUNT(*) as count
+           FROM usage
+           WHERE user_id = $1
+             AND created_at >= $2
+             AND created_at < $3`,
+          [req.user.userId, planContext.cycleStart, planContext.cycleEnd]
+        )
+      : await pool.query(
+          `SELECT COUNT(*) as count
+           FROM usage
+           WHERE user_id = $1
+             AND created_at >= NOW() - INTERVAL '1 month'`,
+          [req.user.userId]
+        );
+    const usageCount = parseInt(usageResult.rows[0].count);
 
     // Define limits per tier
     const monthlyLimit =
@@ -507,11 +521,28 @@ router.get('/', auth, async (req, res) => {
 // Get usage stats
 router.get('/stats', auth, async (req, res) => {
   try {
-    // Monthly usage
-    const monthlyUsage = await pool.query(
-      'SELECT COUNT(*) as count FROM usage WHERE user_id = $1 AND created_at >= NOW() - INTERVAL \'1 month\'',
-      [req.user.userId]
-    );
+    const planContext = await getUserPlanContext(req.user.userId);
+    if (!planContext) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Monthly usage (billing-cycle-based)
+    const monthlyUsage = planContext.cycleStart && planContext.cycleEnd
+      ? await pool.query(
+          `SELECT COUNT(*) as count
+           FROM usage
+           WHERE user_id = $1
+             AND created_at >= $2
+             AND created_at < $3`,
+          [req.user.userId, planContext.cycleStart, planContext.cycleEnd]
+        )
+      : await pool.query(
+          `SELECT COUNT(*) as count
+           FROM usage
+           WHERE user_id = $1
+             AND created_at >= NOW() - INTERVAL '1 month'`,
+          [req.user.userId]
+        );
 
     // Total usage
     const totalUsage = await pool.query(
@@ -519,14 +550,7 @@ router.get('/stats', auth, async (req, res) => {
       [req.user.userId]
     );
 
-    // Get user's subscription tier
-    const userResult = await pool.query(
-      'SELECT subscription_tier FROM users WHERE id = $1',
-      [req.user.userId]
-    );
-
-    const subscriptionTier = userResult.rows[0]?.subscription_tier || 'free';
-    const normalizedTier = normalizeTier(subscriptionTier);
+    const normalizedTier = planContext.tier;
     const planDetails =
       PLANS.find(p => p.id === normalizedTier) || PLANS.find(p => p.id === 'free');
     const monthlyLimit =
@@ -537,7 +561,9 @@ router.get('/stats', auth, async (req, res) => {
       total: parseInt(totalUsage.rows[0].count),
       limit: monthlyLimit,
       remaining: Math.max(0, monthlyLimit - parseInt(monthlyUsage.rows[0].count)),
-      subscription_tier: normalizedTier
+      subscription_tier: normalizedTier,
+      cycleStart: planContext.cycleStart ? planContext.cycleStart.toISOString() : null,
+      cycleEnd: planContext.cycleEnd ? planContext.cycleEnd.toISOString() : null,
     });
   } catch (error) {
     console.error('Get stats error:', error);

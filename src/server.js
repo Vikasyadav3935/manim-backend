@@ -59,6 +59,10 @@ const ensureSchema = async () => {
         ADD COLUMN IF NOT EXISTS avatar_url TEXT,
         ADD COLUMN IF NOT EXISTS subscription_tier TEXT DEFAULT 'free',
         ADD COLUMN IF NOT EXISTS subscription_status TEXT DEFAULT 'active',
+        ADD COLUMN IF NOT EXISTS subscription_started_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS subscription_expires_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS subscription_cancelled_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS subscription_product_id TEXT,
         ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT,
         ADD COLUMN IF NOT EXISTS oauth_provider TEXT,
         ADD COLUMN IF NOT EXISTS oauth_sub TEXT;
@@ -141,6 +145,12 @@ const ensureSchema = async () => {
         plan TEXT,
         status TEXT,
         stripe_subscription_id TEXT,
+        product_id TEXT,
+        purchase_token TEXT,
+        order_id TEXT,
+        start_at TIMESTAMPTZ,
+        expires_at TIMESTAMPTZ,
+        canceled_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
@@ -148,7 +158,16 @@ const ensureSchema = async () => {
         ADD COLUMN IF NOT EXISTS plan TEXT,
         ADD COLUMN IF NOT EXISTS status TEXT,
         ADD COLUMN IF NOT EXISTS stripe_subscription_id TEXT,
+        ADD COLUMN IF NOT EXISTS product_id TEXT,
+        ADD COLUMN IF NOT EXISTS purchase_token TEXT,
+        ADD COLUMN IF NOT EXISTS order_id TEXT,
+        ADD COLUMN IF NOT EXISTS start_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS canceled_at TIMESTAMPTZ,
         ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_user_id ON subscriptions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_purchase_token ON subscriptions(purchase_token);
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_order_id ON subscriptions(order_id);
       ALTER TABLE chat_sessions
         ADD COLUMN IF NOT EXISTS last_activity TIMESTAMPTZ DEFAULT NOW();
 

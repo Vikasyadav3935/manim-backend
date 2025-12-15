@@ -110,6 +110,7 @@ class GooglePlayService {
       // Check if subscription is valid
       const now = Date.now();
       const expiryTime = parseInt(purchase.expiryTimeMillis);
+      const startTime = purchase.startTimeMillis ? parseInt(purchase.startTimeMillis) : null;
       const isActive = expiryTime > now;
       const isCanceled = purchase.cancelReason !== undefined && purchase.cancelReason !== null;
 
@@ -117,6 +118,7 @@ class GooglePlayService {
         valid: isActive,
         orderId: purchase.orderId,
         purchaseState: purchase.paymentState, // 0: Payment pending, 1: Payment received
+        startTimeMillis: startTime,
         expiryTimeMillis: expiryTime,
         autoRenewing: purchase.autoRenewing === true,
         cancelReason: purchase.cancelReason,
