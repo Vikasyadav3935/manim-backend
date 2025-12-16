@@ -243,19 +243,50 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
     }
 
     // Acknowledge the purchase if not in dev mode
+    // CRITICAL: If acknowledgment fails, Google will refund after 3 days
     let acknowledgment = { attempted: false, success: false };
     if (!verification.devMode) {
       acknowledgment.attempted = true;
       try {
-        await googlePlayService.acknowledgeSubscription(productId, purchaseToken);
+        const ackResult = await googlePlayService.acknowledgeSubscription(productId, purchaseToken);
         acknowledgment.success = true;
+        acknowledgment.alreadyAcknowledged = ackResult.alreadyAcknowledged || false;
+
+        console.log('[GooglePlay] Subscription acknowledged successfully', {
+          requestId,
+          userId: req.user.userId,
+          productId,
+          purchaseTokenMasked: maskToken(purchaseToken),
+          alreadyAcknowledged: acknowledgment.alreadyAcknowledged,
+        });
       } catch (ackError) {
-        console.warn('[GooglePlay] Acknowledgement failed (continuing anyway)', {
+        // IMPORTANT: Acknowledgment failure is critical - without it, Google refunds after 3 days
+        console.error('[GooglePlay] CRITICAL: Acknowledgement failed', {
           requestId,
           userId: req.user.userId,
           productId,
           purchaseTokenMasked: maskToken(purchaseToken),
           error: serializeGoogleApiError(ackError),
+          message: 'Purchase will be auto-refunded by Google in 3 days if not acknowledged!',
+        });
+
+        // Return error to client so they know acknowledgment failed
+        return res.status(500).json({
+          error: 'Purchase received but acknowledgement failed',
+          details: 'The purchase was verified but could not be acknowledged with Google Play. Please contact support.',
+          requestId,
+          acknowledgment: {
+            attempted: true,
+            success: false,
+            error: ackError.message,
+          },
+          troubleshooting: {
+            possibleCauses: [
+              'Service account may lack "View financial data" permission in Google Play Console',
+              'Service account credentials may be invalid or expired',
+              'Google Play API may be experiencing issues',
+            ],
+          },
         });
       }
     }

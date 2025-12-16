@@ -190,7 +190,7 @@ class GooglePlayService {
     }
   }
 
-  async acknowledgeSubscription(productId, purchaseToken) {
+  async acknowledgeSubscription(productId, purchaseToken, retries = 3) {
     try {
       if (!this.androidPublisher) {
         const initialized = await this.initialize();
@@ -203,30 +203,71 @@ class GooglePlayService {
         }
       }
 
-      await this.androidPublisher.purchases.subscriptions.acknowledge({
-        packageName: this.packageName,
-        subscriptionId: productId,
-        token: purchaseToken,
-      });
+      // Attempt acknowledgment with retry logic
+      let lastError = null;
+      for (let attempt = 1; attempt <= retries; attempt++) {
+        try {
+          await this.androidPublisher.purchases.subscriptions.acknowledge({
+            packageName: this.packageName,
+            subscriptionId: productId,
+            token: purchaseToken,
+          });
 
-      console.log('[GooglePlay] Subscription acknowledged:', productId);
-      return { success: true };
-    } catch (error) {
-      // If already acknowledged, that's fine
-      if (error.code === 400 && error.message.includes('already acknowledged')) {
-        console.log('[GooglePlay] Subscription already acknowledged');
-        return { success: true, alreadyAcknowledged: true };
+          console.log('[GooglePlay] Subscription acknowledged:', productId, `(attempt ${attempt}/${retries})`);
+          return { success: true, attempt };
+        } catch (attemptError) {
+          lastError = attemptError;
+
+          // If already acknowledged, that's a success
+          if (attemptError.code === 400 && attemptError.message?.includes('already acknowledged')) {
+            console.log('[GooglePlay] Subscription already acknowledged');
+            return { success: true, alreadyAcknowledged: true };
+          }
+
+          // Check if error is retryable (transient errors like 500, 502, 503)
+          const isRetryable =
+            attemptError.code === 'ECONNRESET' ||
+            attemptError.code === 'ETIMEDOUT' ||
+            attemptError.response?.status >= 500;
+
+          if (isRetryable && attempt < retries) {
+            const delay = Math.min(1000 * Math.pow(2, attempt - 1), 5000); // Exponential backoff
+            console.warn(`[GooglePlay] Acknowledgment attempt ${attempt}/${retries} failed, retrying in ${delay}ms...`, {
+              error: attemptError.message,
+              code: attemptError.code,
+              status: attemptError.response?.status,
+            });
+            await new Promise(resolve => setTimeout(resolve, delay));
+            continue;
+          }
+
+          // Non-retryable error or max retries reached
+          break;
+        }
       }
 
-      const apiError = error?.response?.data?.error || error?.response?.data;
-      const apiErrors = apiError?.errors || error?.errors;
-      console.error('[GooglePlay] Acknowledgment error:', {
-        message: error?.message,
-        code: error?.code,
-        status: error?.response?.status,
+      // All retries exhausted
+      const apiError = lastError?.response?.data?.error || lastError?.response?.data;
+      const apiErrors = apiError?.errors || lastError?.errors;
+
+      console.error('[GooglePlay] Acknowledgment failed after retries:', {
+        message: lastError?.message,
+        code: lastError?.code,
+        status: lastError?.response?.status,
         apiError,
         apiErrors,
+        retries,
+        troubleshooting: {
+          hint: lastError?.response?.status === 403
+            ? 'Check service account has "View financial data, orders, and cancellation survey responses" permission in Google Play Console'
+            : lastError?.response?.status === 401
+            ? 'Service account authentication failed - check credentials'
+            : 'Unknown error - check Google Play Console API access',
+        },
       });
+
+      throw lastError;
+    } catch (error) {
       throw error;
     }
   }
