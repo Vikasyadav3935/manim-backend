@@ -88,13 +88,20 @@ class GooglePlayService {
       if (!this.androidPublisher) {
         const initialized = await this.initialize();
         if (!initialized) {
-          // If not configured and dev mode allowed, accept the purchase (dev mode)
-          console.warn('[GooglePlay] Running in development mode - accepting purchase without verification');
+          if (DEV_MODE_ALLOWED) {
+            // If not configured and dev mode allowed, accept the purchase (dev mode)
+            console.warn('[GooglePlay] Running in development mode - accepting purchase without verification');
+            return {
+              valid: true,
+              expiryTimeMillis: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days from now
+              autoRenewing: true,
+              devMode: true,
+            };
+          }
+
           return {
-            valid: true,
-            expiryTimeMillis: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days from now
-            autoRenewing: true,
-            devMode: true,
+            valid: false,
+            error: 'Google Play verification is not configured on the server.',
           };
         }
       }
@@ -130,7 +137,15 @@ class GooglePlayService {
         isExpired: !isActive,
       };
     } catch (error) {
-      console.error('[GooglePlay] Verification error:', error.message);
+      const apiError = error?.response?.data?.error || error?.response?.data;
+      const apiErrors = apiError?.errors || error?.errors;
+      console.error('[GooglePlay] Verification error:', {
+        message: error?.message,
+        code: error?.code,
+        status: error?.response?.status,
+        apiError,
+        apiErrors,
+      });
 
       // If it's a 404, the subscription doesn't exist or token is invalid
       if (error.code === 404) {
@@ -180,8 +195,11 @@ class GooglePlayService {
       if (!this.androidPublisher) {
         const initialized = await this.initialize();
         if (!initialized) {
-          console.warn('[GooglePlay] Running in dev mode - skipping acknowledgment');
-          return { success: true, devMode: true };
+          if (DEV_MODE_ALLOWED) {
+            console.warn('[GooglePlay] Running in dev mode - skipping acknowledgment');
+            return { success: true, devMode: true };
+          }
+          throw new Error('[GooglePlay] Google Play service is not configured on the server.');
         }
       }
 
@@ -200,7 +218,15 @@ class GooglePlayService {
         return { success: true, alreadyAcknowledged: true };
       }
 
-      console.error('[GooglePlay] Acknowledgment error:', error.message);
+      const apiError = error?.response?.data?.error || error?.response?.data;
+      const apiErrors = apiError?.errors || error?.errors;
+      console.error('[GooglePlay] Acknowledgment error:', {
+        message: error?.message,
+        code: error?.code,
+        status: error?.response?.status,
+        apiError,
+        apiErrors,
+      });
       throw error;
     }
   }

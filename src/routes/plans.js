@@ -14,6 +14,29 @@ const {
   normalizeTier,
 } = require('../config/plans');
 
+const createRequestId = () =>
+  `gp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
+const maskToken = token => {
+  if (!token || typeof token !== 'string') return null;
+  const trimmed = token.trim();
+  if (trimmed.length <= 10) return `${trimmed.slice(0, 2)}…${trimmed.slice(-2)}`;
+  return `${trimmed.slice(0, 4)}…${trimmed.slice(-4)}`;
+};
+
+const serializeGoogleApiError = error => {
+  const response = error?.response;
+  const data = response?.data;
+  const apiError = data?.error || data;
+
+  return {
+    message: error?.message,
+    code: error?.code,
+    status: response?.status,
+    apiError,
+  };
+};
+
 // Get all subscription plans
 router.get('/plans', async (req, res) => {
   try {
@@ -24,14 +47,41 @@ router.get('/plans', async (req, res) => {
   }
 });
 
+// Billing notice/config for the app upgrade screen (controlled via backend env vars).
+router.get('/plans/billing-notice', auth, (req, res) => {
+  const enabled = process.env.BILLING_NOTICE_ENABLED === 'true';
+  const rawMessage = (process.env.BILLING_NOTICE_MESSAGE || '').trim();
+  const title = (process.env.BILLING_NOTICE_TITLE || 'Notice').trim();
+  const severity = (process.env.BILLING_NOTICE_SEVERITY || 'warning').toString().toLowerCase();
+  const blockPurchases = process.env.BILLING_BLOCK_PURCHASES === 'true';
+  const message =
+    rawMessage ||
+    (blockPurchases
+      ? 'Payments are temporarily unavailable. Please try again later.'
+      : '');
+
+  res.json({
+    enabled: (enabled && Boolean(message)) || blockPurchases,
+    title,
+    message,
+    severity,
+    blockPurchases,
+    updatedAt: new Date().toISOString(),
+  });
+});
+
 // Confirm Google Play purchase with proper verification
 router.post('/plans/google-play/confirm', auth, async (req, res) => {
+  const requestId = createRequestId();
   try {
-    const { productId, purchaseToken, orderId } = req.body;
+    const { productId, purchaseToken, orderId, source } = req.body;
     console.log('[GooglePlay] confirm request', {
+      requestId,
       productId,
       purchaseTokenPresent: !!purchaseToken,
+      purchaseTokenMasked: maskToken(purchaseToken),
       orderId,
+      source,
       userId: req.user.userId,
     });
 
@@ -43,16 +93,29 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
     const verification = await googlePlayService.verifySubscription(productId, purchaseToken);
 
     if (!verification.valid) {
-      console.warn('[GooglePlay] Invalid purchase:', verification.error);
+      console.warn('[GooglePlay] Invalid purchase', {
+        requestId,
+        error: verification.error,
+        productId,
+        orderId,
+        purchaseTokenMasked: maskToken(purchaseToken),
+        userId: req.user.userId,
+      });
       return res.status(400).json({
         error: 'Invalid purchase',
         details: verification.error,
+        requestId,
       });
     }
 
     // Check if subscription is canceled
     if (verification.isCanceled) {
-      console.log('[GooglePlay] Subscription is canceled, will expire at:', new Date(verification.expiryTimeMillis));
+      console.log('[GooglePlay] Subscription canceled (will expire later)', {
+        requestId,
+        expiresAt: verification.expiryTimeMillis,
+        productId,
+        userId: req.user.userId,
+      });
     }
 
     // Map product ID to plan
@@ -68,10 +131,10 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
       'pro';
 
     if (!planId) {
-      console.warn('[GooglePlay] Unknown productId, defaulting to pro:', productId);
+      console.warn('[GooglePlay] Unknown productId, defaulting to pro', { requestId, productId });
     }
 
-    console.log('[GooglePlay] mapping resolved', { productId, planId, inferredPlan });
+    console.log('[GooglePlay] mapping resolved', { requestId, productId, planId, inferredPlan });
 
     // Determine subscription status
     const subscriptionStatus = verification.isCanceled ? 'canceled' : 'active';
@@ -180,8 +243,21 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
     }
 
     // Acknowledge the purchase if not in dev mode
+    let acknowledgment = { attempted: false, success: false };
     if (!verification.devMode) {
-      await googlePlayService.acknowledgeSubscription(productId, purchaseToken);
+      acknowledgment.attempted = true;
+      try {
+        await googlePlayService.acknowledgeSubscription(productId, purchaseToken);
+        acknowledgment.success = true;
+      } catch (ackError) {
+        console.warn('[GooglePlay] Acknowledgement failed (continuing anyway)', {
+          requestId,
+          userId: req.user.userId,
+          productId,
+          purchaseTokenMasked: maskToken(purchaseToken),
+          error: serializeGoogleApiError(ackError),
+        });
+      }
     }
 
     res.json({
@@ -191,10 +267,20 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
       expiresAt: expiresAt ? expiresAt.toISOString() : null,
       autoRenewing: verification.autoRenewing,
       isCanceled: verification.isCanceled,
+      acknowledgment,
+      requestId,
     });
   } catch (error) {
-    console.error('Google Play confirm error:', error);
-    res.status(500).json({ error: 'Failed to confirm purchase' });
+    console.error('[GooglePlay] confirm error', {
+      requestId,
+      userId: req.user?.userId,
+      error: serializeGoogleApiError(error),
+    });
+    res.status(500).json({
+      error: 'Failed to confirm purchase',
+      details: error?.message,
+      requestId,
+    });
   }
 });
 
