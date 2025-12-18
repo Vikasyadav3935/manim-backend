@@ -700,7 +700,7 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
         async function revokeUserSubscription(userId) {
             const label = getUserLabel(userId);
             const confirmed = confirm(
-                'Revoke subscription for ' + label + '?\n\nThis will set subscription tier to FREE and status to REVOKED.'
+                'Revoke subscription for ' + label + '?\\n\\nThis will set subscription tier to FREE and status to REVOKED.'
             );
             if (!confirmed) return;
 
