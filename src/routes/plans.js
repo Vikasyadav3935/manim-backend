@@ -37,6 +37,16 @@ const serializeGoogleApiError = error => {
   };
 };
 
+const toGooglePlayObfuscatedAccountId = userId => `user:${userId}`;
+
+const extractUserIdFromGooglePlayObfuscatedAccountId = accountId => {
+  if (!accountId || typeof accountId !== 'string') return null;
+  const match = accountId.trim().match(/^user:(\d+)$/);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
 // Get all subscription plans
 router.get('/plans', async (req, res) => {
   try {
@@ -118,6 +128,68 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
       });
     }
 
+    const expectedAccountId = toGooglePlayObfuscatedAccountId(req.user.userId);
+    const purchaseAccountId = verification.obfuscatedExternalAccountId;
+    const isDevMode = verification.devMode === true;
+
+    // Prevent a valid Play Store subscription on this device from being applied to the wrong Manim account.
+    if (!isDevMode) {
+      if (purchaseAccountId && purchaseAccountId !== expectedAccountId) {
+        console.warn('[GooglePlay] Account mismatch for purchaseToken', {
+          requestId,
+          userId: req.user.userId,
+          expectedAccountId,
+          purchaseAccountId,
+          productId,
+          purchaseTokenMasked: maskToken(purchaseToken),
+          source,
+        });
+        return res.status(403).json({
+          error: 'This subscription is linked to a different Manim account.',
+          requestId,
+        });
+      }
+
+      // If we cannot read the obfuscated account id from Google, only allow confirming a token that is
+      // already linked to this user (prevents cross-account upgrades).
+      if (!purchaseAccountId) {
+        try {
+          const tokenOwner = await pool.query(
+            `SELECT user_id
+             FROM subscriptions
+             WHERE purchase_token = $1
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [purchaseToken]
+          );
+          const ownerUserId = tokenOwner.rows[0]?.user_id ?? null;
+
+          if (!ownerUserId) {
+            console.warn('[GooglePlay] Missing obfuscated account id; refusing to link new token', {
+              requestId,
+              userId: req.user.userId,
+              productId,
+              purchaseTokenMasked: maskToken(purchaseToken),
+              source,
+            });
+            return res.status(403).json({
+              error: 'Unable to verify purchase ownership for this account. Please contact support.',
+              requestId,
+            });
+          }
+
+          if (Number(ownerUserId) !== Number(req.user.userId)) {
+            return res.status(409).json({
+              error: 'This subscription is already linked to another Manim account.',
+              requestId,
+            });
+          }
+        } catch (lookupError) {
+          console.warn('[GooglePlay] Could not check token ownership:', lookupError?.message || lookupError);
+        }
+      }
+    }
+
     // Map product ID to plan
     const normalizedMap = Object.entries(GOOGLE_PLAY_PLAN_MAP).reduce((acc, [key, value]) => {
       if (key) acc[key] = value;
@@ -145,6 +217,23 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
       : null;
     const stripeSubscriptionId = verification.orderId || orderId || productId;
 
+    // If a buggy client previously linked this token to multiple users, re-assign all rows for this
+    // purchase token to the verified owner so webhooks and renewals map correctly.
+    if (!isDevMode && purchaseAccountId === expectedAccountId) {
+      try {
+        await pool.query(
+          `UPDATE subscriptions
+           SET user_id = $1,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE purchase_token = $2
+             AND user_id <> $1`,
+          [req.user.userId, purchaseToken]
+        );
+      } catch (reassignError) {
+        console.warn('[GooglePlay] Failed to reassign subscriptions for token:', reassignError?.message || reassignError);
+      }
+    }
+
     // Update user subscription
     await pool.query(
       `UPDATE users
@@ -168,48 +257,41 @@ router.post('/plans/google-play/confirm', auth, async (req, res) => {
     );
 
     // Check if subscription already exists
-    const existingSub = purchaseToken
-      ? await pool.query(
-          `SELECT id FROM subscriptions
-           WHERE user_id = $1 AND purchase_token = $2
-           LIMIT 1`,
-          [req.user.userId, purchaseToken]
-        )
-      : await pool.query(
-          `SELECT id FROM subscriptions
-           WHERE user_id = $1 AND stripe_subscription_id = $2
-           LIMIT 1`,
-          [req.user.userId, stripeSubscriptionId]
-        );
+    const existingSub = await pool.query(
+      `SELECT id FROM subscriptions
+       WHERE purchase_token = $1
+       LIMIT 1`,
+      [purchaseToken]
+    );
 
     if (existingSub.rows.length > 0) {
       // Update existing subscription
-	      await pool.query(
-	        `UPDATE subscriptions
-	         SET status = $1,
-	             plan = $2,
-	             stripe_subscription_id = $3,
-	             product_id = $4,
-	             purchase_token = $5,
-	             order_id = $6,
-	             start_at = $7,
-	             expires_at = $8,
-	             canceled_at = $9,
-	             updated_at = CURRENT_TIMESTAMP
-	         WHERE id = $10`,
-	        [
-	          subscriptionStatus,
-	          inferredPlan,
-	          stripeSubscriptionId,
-	          productId,
+      await pool.query(
+        `UPDATE subscriptions
+         SET status = $1,
+             plan = $2,
+             stripe_subscription_id = $3,
+             product_id = $4,
+             purchase_token = $5,
+             order_id = $6,
+             start_at = $7,
+             expires_at = $8,
+             canceled_at = $9,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $10`,
+        [
+          subscriptionStatus,
+          inferredPlan,
+          stripeSubscriptionId,
+          productId,
           purchaseToken || null,
           verification.orderId || orderId || null,
           startedAt,
-	          expiresAt,
-	          canceledAt,
-	          existingSub.rows[0].id,
-	        ]
-	      );
+          expiresAt,
+          canceledAt,
+          existingSub.rows[0].id,
+        ]
+      );
     } else {
       // Insert new subscription
       await pool.query(
@@ -529,6 +611,10 @@ router.post('/plans/google-play/webhook', async (req, res) => {
       console.error('[GooglePlay Webhook] Verification failed:', verifyError.message);
     }
 
+    const userIdFromAccountId = extractUserIdFromGooglePlayObfuscatedAccountId(
+      verification?.obfuscatedExternalAccountId
+    );
+
     const lookupByToken = async () => {
       try {
         const byToken = await pool.query(
@@ -566,7 +652,7 @@ router.post('/plans/google-play/webhook', async (req, res) => {
     };
 
     // Find user for this subscription notification.
-    let userId = await lookupByToken();
+    let userId = userIdFromAccountId || (await lookupByToken());
     if (!userId && verification?.orderId) {
       userId = await lookupByOrderId(verification.orderId);
     }

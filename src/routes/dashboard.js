@@ -82,6 +82,67 @@ router.get('/api/dashboard/data', requireAuth, async (req, res) => {
   }
 });
 
+// Admin: Revoke a user's subscription (now protected)
+router.post('/api/dashboard/users/:userId/revoke-subscription', requireAuth, async (req, res) => {
+  const userId = Number.parseInt(req.params.userId, 10);
+  if (!Number.isFinite(userId)) {
+    return res.status(400).json({ error: 'Invalid userId' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const updatedUser = await client.query(
+      `UPDATE users
+       SET subscription_tier = 'free',
+           subscription_status = 'revoked',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1
+       RETURNING id,
+                 email,
+                 name,
+                 avatar_url,
+                 subscription_tier,
+                 subscription_status,
+                 subscription_started_at,
+                 subscription_expires_at,
+                 subscription_cancelled_at,
+                 subscription_product_id,
+                 created_at,
+                 updated_at`,
+      [userId]
+    );
+
+    if (updatedUser.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    await client.query(
+      `UPDATE subscriptions
+       SET status = 'revoked',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE user_id = $1
+         AND (status IS NULL OR status NOT IN ('expired', 'revoked'))`,
+      [userId]
+    );
+
+    await client.query('COMMIT');
+    res.json({ success: true, user: updatedUser.rows[0] });
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      console.error('Error rolling back revoke transaction:', rollbackError);
+    }
+    console.error('Error revoking subscription:', error);
+    res.status(500).json({ error: 'Failed to revoke subscription' });
+  } finally {
+    client.release();
+  }
+});
+
 // Serve the login page
 router.get('/dashboard/login', (req, res) => {
   res.send(`
@@ -438,6 +499,25 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
             background: #4caf50;
             color: white;
         }
+
+        .action-btn {
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 0.85em;
+            font-weight: bold;
+            padding: 8px 12px;
+            white-space: nowrap;
+        }
+
+        .revoke-btn {
+            background: #f44336;
+            color: white;
+        }
+
+        .revoke-btn:hover {
+            background: #d32f2f;
+        }
     </style>
 </head>
 <body>
@@ -507,12 +587,14 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
         const urlParams = new URLSearchParams(window.location.search);
         let sessionId = urlParams.get('sessionId') || localStorage.getItem('dashboardSessionId');
 
-        if (!sessionId) {
-            window.location.href = '/dashboard/login';
-        } else {
-            // Store in localStorage for API calls
-            localStorage.setItem('dashboardSessionId', sessionId);
-        }
+	        if (!sessionId) {
+	            window.location.href = '/dashboard/login';
+	        } else {
+	            // Store in localStorage for API calls
+	            localStorage.setItem('dashboardSessionId', sessionId);
+	        }
+
+	        let currentUsers = [];
 
         function logout() {
             fetch('/api/dashboard/logout', {
@@ -609,6 +691,44 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
             return html;
         }
 
+        function getUserLabel(userId) {
+            const user = currentUsers.find(u => String(u.id) === String(userId));
+            if (user && user.email) return user.email + ' (ID ' + userId + ')';
+            return 'ID ' + userId;
+        }
+
+        async function revokeUserSubscription(userId) {
+            const label = getUserLabel(userId);
+            const confirmed = confirm(
+                'Revoke subscription for ' + label + '?\n\nThis will set subscription tier to FREE and status to REVOKED.'
+            );
+            if (!confirmed) return;
+
+            try {
+                const response = await fetch('/api/dashboard/users/' + userId + '/revoke-subscription', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Session-Id': sessionId
+                    }
+                });
+
+                if (response.status === 401) {
+                    localStorage.removeItem('dashboardSessionId');
+                    window.location.href = '/dashboard/login';
+                    return;
+                }
+
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || 'Failed to revoke subscription');
+
+                alert('Subscription revoked.');
+                loadData();
+            } catch (error) {
+                alert('Failed to revoke subscription: ' + (error && error.message ? error.message : error));
+            }
+        }
+
         async function loadData() {
             try {
                 const response = await fetch('/api/dashboard/data', {
@@ -627,6 +747,7 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
 
                 const data = await response.json();
                 const users = data.users || [];
+                currentUsers = users;
                 const modelUsage = data.modelUsage || [];
                 const usage = data.usage || [];
                 const subscriptions = data.subscriptions || [];
@@ -663,6 +784,15 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                     { key: 'subscription_expires_at', label: 'Expires', format: 'date' },
                     { key: 'subscription_cancelled_at', label: 'Canceled', format: 'date' },
                     { key: 'subscription_product_id', label: 'Product', format: 'truncate' },
+                    {
+                        label: 'Actions',
+                        get: (row) => {
+                            const tier = (row.subscription_tier || 'free').toString().toLowerCase();
+                            const status = (row.subscription_status || '').toString().toLowerCase();
+                            if (tier === 'free' || status === 'revoked') return '<span style="color:#999;">—</span>';
+                            return '<button class="action-btn revoke-btn" onclick="revokeUserSubscription(' + row.id + ')">Revoke</button>';
+                        }
+                    },
                     { key: 'created_at', label: 'Created At', format: 'date' }
                 ]);
 

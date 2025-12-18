@@ -96,6 +96,8 @@ class GooglePlayService {
               expiryTimeMillis: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days from now
               autoRenewing: true,
               devMode: true,
+              obfuscatedExternalAccountId: null,
+              obfuscatedExternalProfileId: null,
             };
           }
 
@@ -135,6 +137,8 @@ class GooglePlayService {
         countryCode: purchase.countryCode,
         isCanceled,
         isExpired: !isActive,
+        obfuscatedExternalAccountId: purchase.obfuscatedExternalAccountId || purchase.externalAccountId || null,
+        obfuscatedExternalProfileId: purchase.obfuscatedExternalProfileId || null,
       };
     } catch (error) {
       const apiError = error?.response?.data?.error || error?.response?.data;
@@ -219,7 +223,19 @@ class GooglePlayService {
           lastError = attemptError;
 
           // If already acknowledged, that's a success
-          if (attemptError.code === 400 && attemptError.message?.includes('already acknowledged')) {
+          const apiMessage =
+            attemptError?.response?.data?.error?.message ||
+            attemptError?.response?.data?.message ||
+            '';
+          const apiReason = attemptError?.response?.data?.error?.errors?.[0]?.reason || '';
+
+          const isAlreadyAcknowledged =
+            (attemptError.code === 400 || attemptError.response?.status === 400) &&
+            (apiReason === 'alreadyAcknowledged' ||
+              /already acknowledged/i.test(attemptError.message || '') ||
+              /already acknowledged/i.test(apiMessage));
+
+          if (isAlreadyAcknowledged) {
             console.log('[GooglePlay] Subscription already acknowledged');
             return { success: true, alreadyAcknowledged: true };
           }
