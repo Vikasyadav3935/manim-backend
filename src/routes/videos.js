@@ -92,7 +92,7 @@ router.post('/generate', auth, async (req, res) => {
       quality = '480p',
       model = 'claude-sonnet-4-5',
       mode = 'landscape',
-      substype,
+      // Note: substype removed - always use database tier for security
     } = req.body;
 
     if (!prompt) {
@@ -104,14 +104,14 @@ router.post('/generate', auth, async (req, res) => {
 
     // Validate model
     const selectedModel = ALL_VALID_MODELS.includes(model) ? model : 'claude-sonnet-4-5';
-    const validSubtypes = ['free', 'pro'];
 
+    // Get user's subscription tier from database (authoritative source)
     const planContext = await getUserPlanContext(req.user.userId);
     if (!planContext) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    const subscriptionTier = planContext.tier;
+    const subscriptionTier = planContext.tier;  // 'free' or 'pro' from database
     const planDetails = PLANS.find(p => p.id === subscriptionTier) || PLANS[0];
 
     // Check user's usage for the current billing month:
@@ -277,11 +277,8 @@ router.post('/generate', auth, async (req, res) => {
       const defaultPollMs = 600000; // default 10 minutes for generation
       const pollMaxMs = parseInt(process.env.LAMBDA_STATUS_TIMEOUT_MS || `${defaultPollMs}`);
 
-      const effectiveSubtype = validSubtypes.includes((substype || '').toLowerCase())
-        ? (substype || '').toLowerCase()
-        : subscriptionTier === 'pro'
-          ? 'pro'
-          : 'free';
+      // Always use database subscription tier (never trust client-provided substype)
+      const effectiveSubtype = subscriptionTier === 'pro' ? 'pro' : 'free';
 
       const lambdaPayload = {
         prompt,
