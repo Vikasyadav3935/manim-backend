@@ -308,6 +308,9 @@ router.post('/generate', auth, async (req, res) => {
 
       console.log('Lambda response status:', response.status);
       console.log('Lambda response data keys:', Object.keys(response.data || {}));
+      if (response.data?.compute_type) {
+        console.log(`🚀 Video generation using: ${response.data.compute_type.toUpperCase()} compute (quality: ${selectedQuality})`);
+      }
       if (response.data?.video_url) {
         console.log('Lambda returned video_url:', response.data.video_url);
       }
