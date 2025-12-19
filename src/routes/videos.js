@@ -13,6 +13,8 @@ const {
 
 const router = express.Router();
 
+const ASSISTANT_PLACEHOLDER = 'Here is your generated Manim animation!';
+
 // Context window limit
 const CONTEXT_WINDOW_LIMIT = parseInt(process.env.CONTEXT_WINDOW_LIMIT || '10');
 const ALL_VALID_QUALITIES = Array.from(
@@ -81,6 +83,45 @@ const extractTokenUsage = (data = {}) => {
     completionTokens,
     totalTokens: derivedTotal
   };
+};
+
+const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
+
+const looksLikeManimCode = (content) => {
+  if (!isNonEmptyString(content)) return false;
+  const trimmed = content.trim();
+  const lineCount = trimmed.split(/\r?\n/).length;
+  const hasFence = trimmed.includes('```');
+  const hintPatterns = [
+    /from\s+manim\s+import/i,
+    /\bclass\s+\w+\s*\(.*Scene.*\)/,
+    /\bdef\s+construct\b/i,
+    /\bself\.play\b/,
+    /\bself\.wait\b/,
+    /\bMathTex\b/,
+    /\bAxes\b/,
+  ];
+  const hintMatches = hintPatterns.filter(pattern => pattern.test(trimmed)).length;
+
+  if (hasFence) return true;
+  if (hintMatches >= 2) return true;
+  return lineCount >= 4 && hintMatches >= 1;
+};
+
+const sanitizeChatMessage = (row) => {
+  const content = typeof row.content === 'string' ? row.content : '';
+  const shouldRedact = row.role === 'assistant' && (
+    isNonEmptyString(row.generated_code) || looksLikeManimCode(content)
+  );
+  const safeContent = shouldRedact ? ASSISTANT_PLACEHOLDER : content;
+  const { generated_code, ...rest } = row;
+  return { ...rest, content: safeContent };
+};
+
+const stripGeneratedCode = (payload) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const { generated_code, generatedCode, ...rest } = payload;
+  return rest;
 };
 
 // Generate video (proxy to Lambda)
@@ -385,12 +426,13 @@ router.post('/generate', auth, async (req, res) => {
       );
 
       // Add assistant message to history
+      const assistantContent = ASSISTANT_PLACEHOLDER;
       await pool.query(
         'INSERT INTO chat_messages (session_id, role, content, generated_code, video_url, s3_key, quality) VALUES ($1, $2, $3, $4, $5, $6, $7)',
         [
           currentSessionId,
           'assistant',
-          finalData.generated_code || '',
+          assistantContent,
           finalData.generated_code || '',
           finalData.video_url || '',
           finalData.s3_key || '',
@@ -411,8 +453,9 @@ router.post('/generate', auth, async (req, res) => {
         [currentSessionId, CONTEXT_WINDOW_LIMIT * 2]
       );
 
+      const sanitizedFinalData = stripGeneratedCode(finalData);
       res.json({
-        ...finalData,
+        ...sanitizedFinalData,
         session_id: currentSessionId,
         status_url: finalData.status_url,
         quality: selectedQuality,
@@ -471,8 +514,9 @@ router.get('/status/:jobId', auth, async (req, res) => {
       headers: buildLambdaHeaders(),
       timeout: 20000
     });
+    const sanitizedStatus = stripGeneratedCode(response.data || {});
     res.json({
-      ...response.data,
+      ...sanitizedStatus,
       status_url: statusUrl
     });
   } catch (error) {
@@ -619,9 +663,10 @@ router.get('/sessions/:sessionId/messages', auth, async (req, res) => {
       [sessionId]
     );
 
+    const messages = result.rows.map(sanitizeChatMessage);
     res.json({
       session_id: sessionId,
-      messages: result.rows
+      messages
     });
   } catch (error) {
     console.error('Get messages error:', error);

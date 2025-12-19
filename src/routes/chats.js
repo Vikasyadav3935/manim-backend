@@ -3,6 +3,41 @@ const router = express.Router();
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 
+const ASSISTANT_PLACEHOLDER = 'Here is your generated Manim animation!';
+
+const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
+
+const looksLikeManimCode = (content) => {
+  if (!isNonEmptyString(content)) return false;
+  const trimmed = content.trim();
+  const lineCount = trimmed.split(/\r?\n/).length;
+  const hasFence = trimmed.includes('```');
+  const hintPatterns = [
+    /from\s+manim\s+import/i,
+    /\bclass\s+\w+\s*\(.*Scene.*\)/,
+    /\bdef\s+construct\b/i,
+    /\bself\.play\b/,
+    /\bself\.wait\b/,
+    /\bMathTex\b/,
+    /\bAxes\b/,
+  ];
+  const hintMatches = hintPatterns.filter(pattern => pattern.test(trimmed)).length;
+
+  if (hasFence) return true;
+  if (hintMatches >= 2) return true;
+  return lineCount >= 4 && hintMatches >= 1;
+};
+
+const sanitizeChatMessage = (row) => {
+  const content = typeof row.content === 'string' ? row.content : '';
+  const shouldRedact = row.role === 'assistant' && (
+    isNonEmptyString(row.generated_code) || looksLikeManimCode(content)
+  );
+  const safeContent = shouldRedact ? ASSISTANT_PLACEHOLDER : content;
+  const { generated_code, ...rest } = row;
+  return { ...rest, content: safeContent };
+};
+
 // Get all chat sessions for a user
 router.get('/sessions', auth, async (req, res) => {
   try {
@@ -71,9 +106,10 @@ router.get('/sessions/:sessionId/messages', auth, async (req, res) => {
       [sessionId]
     );
 
+    const messages = result.rows.map(sanitizeChatMessage);
     res.json({
       success: true,
-      messages: result.rows
+      messages
     });
   } catch (error) {
     console.error('Error fetching messages:', error);
@@ -118,6 +154,11 @@ router.post('/sessions/:sessionId/messages', auth, async (req, res) => {
 
     const { sessionId } = req.params;
     const { role, content, prompt, generatedCode, videoUrl, s3Key } = req.body;
+    const rawContent = typeof content === 'string' ? content : '';
+    const shouldRedact = role === 'assistant' && (
+      isNonEmptyString(generatedCode) || looksLikeManimCode(rawContent)
+    );
+    const contentToStore = shouldRedact ? ASSISTANT_PLACEHOLDER : rawContent;
 
     // Verify session belongs to user
     const sessionCheck = await client.query(
@@ -138,7 +179,7 @@ router.post('/sessions/:sessionId/messages', auth, async (req, res) => {
       `INSERT INTO chat_messages (session_id, role, content, prompt, generated_code, video_url, s3_key, created_at)
       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
       RETURNING *`,
-      [sessionId, role, content, prompt, generatedCode, videoUrl, s3Key]
+      [sessionId, role, contentToStore, prompt, generatedCode, videoUrl, s3Key]
     );
 
     // Update session last_activity
@@ -151,7 +192,7 @@ router.post('/sessions/:sessionId/messages', auth, async (req, res) => {
 
     res.json({
       success: true,
-      message: messageResult.rows[0]
+      message: sanitizeChatMessage(messageResult.rows[0])
     });
   } catch (error) {
     await client.query('ROLLBACK');
