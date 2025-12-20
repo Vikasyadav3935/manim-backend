@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const pool = require('../config/database');
 const admin = require('../config/firebase');
 const { getUserPlanContext } = require('../services/subscriptionService');
+const auth = require('../middleware/auth');
 
 const router = express.Router();
 const GOOGLE_TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
@@ -20,6 +21,31 @@ const buildAuthResponse = (user, token) => ({
   },
   token,
 });
+
+const DELETE_REASONS = new Set([
+  'not_useful',
+  'too_expensive',
+  'technical_issues',
+  'privacy_concerns',
+  'switching_service',
+  'other',
+]);
+
+const reactivateUser = async (userId) => {
+  const result = await pool.query(
+    `UPDATE users
+     SET deleted_at = NULL,
+         deletion_reason = NULL,
+         deletion_details = NULL,
+         deletion_scheduled_at = NULL,
+         reactivated_at = NOW(),
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING id, email, name, subscription_tier, avatar_url`,
+    [userId]
+  );
+  return result.rows[0];
+};
 
 const issueJwt = (user) =>
   jwt.sign(
@@ -118,12 +144,19 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ error: 'Invalid credentials' });
     }
 
-    const user = result.rows[0];
+    let user = result.rows[0];
 
     // Check password
     const validPassword = await bcrypt.compare(password, user.password);
     if (!validPassword) {
       return res.status(400).json({ error: 'Invalid credentials' });
+    }
+
+    if (user.deleted_at) {
+      const reactivated = await reactivateUser(user.id);
+      if (reactivated) {
+        user = reactivated;
+      }
     }
 
     const token = issueJwt(user);
@@ -165,6 +198,46 @@ router.get('/me', async (req, res) => {
   }
 });
 
+// Soft delete account (deactivate + schedule deletion)
+router.post('/delete', auth, async (req, res) => {
+  try {
+    const { reason, details } = req.body || {};
+    const userId = req.user.userId;
+
+    if (!reason || !DELETE_REASONS.has(reason)) {
+      return res.status(400).json({ error: 'Valid deletion reason is required' });
+    }
+
+    const normalizedDetails =
+      typeof details === 'string' && details.trim().length > 0 ? details.trim() : null;
+
+    const result = await pool.query(
+      `UPDATE users
+       SET deleted_at = NOW(),
+           deletion_reason = $2,
+           deletion_details = $3,
+           deletion_scheduled_at = NOW() + INTERVAL '30 days',
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING id, email, deleted_at, deletion_scheduled_at`,
+      [userId, reason, normalizedDetails]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    res.json({
+      success: true,
+      deletedAt: result.rows[0].deleted_at,
+      scheduledFor: result.rows[0].deletion_scheduled_at,
+    });
+  } catch (error) {
+    console.error('Delete account error:', error);
+    res.status(500).json({ error: 'Server error during account deletion' });
+  }
+});
+
 // Firebase Google OAuth sign-in
 router.post('/oauth/google', async (req, res) => {
   try {
@@ -191,13 +264,33 @@ router.post('/oauth/google', async (req, res) => {
     const avatar = decodedToken.picture;
 
     let userResult = await pool.query(
-      'SELECT id, email, name, subscription_tier, avatar_url, oauth_provider, oauth_sub FROM users WHERE oauth_provider = $1 AND oauth_sub = $2',
+      `SELECT id,
+              email,
+              name,
+              subscription_tier,
+              avatar_url,
+              oauth_provider,
+              oauth_sub,
+              deleted_at,
+              deletion_scheduled_at
+       FROM users
+       WHERE oauth_provider = $1 AND oauth_sub = $2`,
       ['google', sub]
     );
 
     if (userResult.rows.length === 0) {
       userResult = await pool.query(
-        'SELECT id, email, name, subscription_tier, avatar_url, oauth_provider, oauth_sub FROM users WHERE email = $1',
+        `SELECT id,
+                email,
+                name,
+                subscription_tier,
+                avatar_url,
+                oauth_provider,
+                oauth_sub,
+                deleted_at,
+                deletion_scheduled_at
+         FROM users
+         WHERE email = $1`,
         [email]
       );
     }
@@ -225,10 +318,25 @@ router.post('/oauth/google', async (req, res) => {
       }
 
       const refreshed = await pool.query(
-        'SELECT id, email, name, subscription_tier, avatar_url FROM users WHERE id = $1',
+        `SELECT id,
+                email,
+                name,
+                subscription_tier,
+                avatar_url,
+                deleted_at,
+                deletion_scheduled_at
+         FROM users
+         WHERE id = $1`,
         [userResult.rows[0].id]
       );
       user = refreshed.rows[0];
+    }
+
+    if (user.deleted_at) {
+      const reactivated = await reactivateUser(user.id);
+      if (reactivated) {
+        user = reactivated;
+      }
     }
 
     const token = issueJwt(user);

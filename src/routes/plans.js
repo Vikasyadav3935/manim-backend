@@ -486,7 +486,7 @@ router.get('/plans/subscription/status', auth, async (req, res) => {
     let subscriptionData = null;
     try {
       const subResult = await pool.query(
-        `SELECT stripe_subscription_id, status, created_at, updated_at, expires_at, start_at
+        `SELECT stripe_subscription_id, status, created_at, updated_at, expires_at, start_at, canceled_at, product_id, purchase_token
          FROM subscriptions
          WHERE user_id = $1
          ORDER BY created_at DESC
@@ -502,16 +502,50 @@ router.get('/plans/subscription/status', auth, async (req, res) => {
     const hasActiveSubscription = planContext.tier !== 'free';
     const expiresAt = planContext.expiresAt || subscriptionData?.expires_at || null;
     const startedAt = planContext.startedAt || subscriptionData?.start_at || null;
+    const canceledAt = user.subscription_cancelled_at || subscriptionData?.canceled_at || null;
+    const currentStatus = user.subscription_status || subscriptionData?.status || 'none';
+
+    // Determine if subscription will auto-renew
+    // A subscription will NOT renew if it's canceled or expired
+    const willAutoRenew = hasActiveSubscription && currentStatus === 'active' && !canceledAt;
+
+    // Check if we have an active Google Play subscription with verification
+    let autoRenewing = null;
+    if (subscriptionData?.product_id && subscriptionData?.purchase_token) {
+      try {
+        const verification = await googlePlayService.verifySubscription(
+          subscriptionData.product_id,
+          subscriptionData.purchase_token
+        );
+        if (verification.valid) {
+          autoRenewing = verification.autoRenewing;
+        }
+      } catch (verifyError) {
+        console.warn('[Subscription Status] Could not verify with Google Play:', verifyError.message);
+      }
+    }
+
+    const productId = user.subscription_product_id || subscriptionData?.product_id || null;
+    const packageName = process.env.ANDROID_PACKAGE_NAME || 'com.manim.mobile';
 
     res.json({
       hasSubscription: hasActiveSubscription,
       tier: planContext.tier,
-      status: user.subscription_status || subscriptionData?.status || 'none',
+      status: currentStatus,
       subscriptionId: subscriptionData?.stripe_subscription_id || null,
+      productId, // Google Play subscription product ID
+      packageName, // Android package name
       updatedAt: subscriptionData?.updated_at || null,
       expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
       startedAt: startedAt ? new Date(startedAt).toISOString() : null,
-      manageUrl: 'https://play.google.com/store/account/subscriptions',
+      canceledAt: canceledAt ? new Date(canceledAt).toISOString() : null,
+      willAutoRenew,
+      autoRenewing, // From Google Play API (null if not available)
+      isCanceled: currentStatus === 'canceled' || !!canceledAt,
+      isExpired: currentStatus === 'expired',
+      manageUrl: productId
+        ? `https://play.google.com/store/account/subscriptions?sku=${productId}&package=${packageName}`
+        : 'https://play.google.com/store/account/subscriptions',
     });
   } catch (error) {
     console.error('Get subscription status error:', error);
@@ -534,12 +568,22 @@ router.post('/plans/subscription/cancel', auth, async (req, res) => {
       return res.status(404).json({ error: 'No active subscription found' });
     }
 
+    const user = planContext.user;
+    const productId = user.subscription_product_id || null;
+    const packageName = process.env.ANDROID_PACKAGE_NAME || 'com.manim.mobile';
+
     // Users must cancel through Google Play Store
-    // We can't cancel server-side, but we can provide the link
+    // We can't cancel server-side, but we can provide the specific subscription link
+    const manageUrl = productId
+      ? `https://play.google.com/store/account/subscriptions?sku=${productId}&package=${packageName}`
+      : 'https://play.google.com/store/account/subscriptions';
+
     res.json({
       success: false,
       message: 'To cancel your subscription, please visit Google Play Store.',
-      manageUrl: 'https://play.google.com/store/account/subscriptions',
+      manageUrl,
+      productId,
+      packageName,
       instructions: [
         '1. Open Google Play Store app',
         '2. Tap Menu > Subscriptions',

@@ -65,7 +65,12 @@ const ensureSchema = async () => {
         ADD COLUMN IF NOT EXISTS subscription_product_id TEXT,
         ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT,
         ADD COLUMN IF NOT EXISTS oauth_provider TEXT,
-        ADD COLUMN IF NOT EXISTS oauth_sub TEXT;
+        ADD COLUMN IF NOT EXISTS oauth_sub TEXT,
+        ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS deletion_reason TEXT,
+        ADD COLUMN IF NOT EXISTS deletion_details TEXT,
+        ADD COLUMN IF NOT EXISTS deletion_scheduled_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS reactivated_at TIMESTAMPTZ;
       CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 
       CREATE TABLE IF NOT EXISTS api_keys (
