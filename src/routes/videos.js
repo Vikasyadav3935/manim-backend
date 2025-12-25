@@ -131,7 +131,7 @@ router.post('/generate', auth, async (req, res) => {
       prompt,
       session_id,
       quality = '480p',
-      model = 'claude-sonnet-4-5',
+      model = 'gemini-3-pro-preview',
       mode = 'landscape',
       // Note: substype removed - always use database tier for security
     } = req.body;
@@ -144,7 +144,7 @@ router.post('/generate', auth, async (req, res) => {
     const selectedQuality = ALL_VALID_QUALITIES.includes(quality) ? quality : '480p';
 
     // Validate model
-    const selectedModel = ALL_VALID_MODELS.includes(model) ? model : 'claude-sonnet-4-5';
+    const selectedModel = ALL_VALID_MODELS.includes(model) ? model : 'gemini-3-pro-preview';
 
     // Get user's subscription tier from database (authoritative source)
     const planContext = await getUserPlanContext(req.user.userId);
@@ -242,15 +242,30 @@ router.post('/generate', auth, async (req, res) => {
       } else {
         // Load conversation history for context
         const historyResult = await pool.query(
-          `SELECT role, content FROM chat_messages
+          `SELECT role, content, prompt, generated_code FROM chat_messages
            WHERE session_id = $1
            ORDER BY created_at DESC
            LIMIT $2`,
           [currentSessionId, CONTEXT_WINDOW_LIMIT * 2]
         );
 
-        // Reverse to get chronological order
-        conversationHistory = historyResult.rows.reverse();
+        // Reverse to get chronological order and build proper context
+        conversationHistory = historyResult.rows.reverse().map(msg => {
+          if (msg.role === 'user') {
+            // For user messages, use the original prompt
+            return {
+              role: msg.role,
+              content: `Generate Manim code for: ${msg.prompt || msg.content}`
+            };
+          } else {
+            // For assistant messages, send the actual content we saved
+            // This provides context to the AI about what was previously generated
+            return {
+              role: msg.role,
+              content: msg.content || 'I generated a Manim animation for your request.'
+            };
+          }
+        });
 
         // Update session activity
         await pool.query(
@@ -263,7 +278,7 @@ router.post('/generate', auth, async (req, res) => {
     // Add user message to history
     await pool.query(
       'INSERT INTO chat_messages (session_id, role, content, prompt) VALUES ($1, $2, $3, $4)',
-      [currentSessionId, 'user', `Generate Manim code for: ${prompt}`, prompt]
+      [currentSessionId, 'user', prompt, prompt]
     );
 
     const pollJobStatus = async (statusUrl, jobId, maxMs) => {
@@ -284,7 +299,8 @@ router.post('/generate', auth, async (req, res) => {
           throw err;
         }
         lastStatus = statusResp.data;
-        const { status, stage, stage_message, progress } = statusResp.data || {};
+        const { stage, stage_message, progress } = statusResp.data || {};
+        const status = statusResp.data?.status;
 
         if (stage && stage !== lastStage) {
           console.log(
@@ -296,10 +312,10 @@ router.post('/generate', auth, async (req, res) => {
           lastStage = stage;
         }
 
-        if (statusResp.data?.status === 'completed' || statusResp.data?.video_url) {
+        if (status === 'completed' || statusResp.data?.video_url) {
           return statusResp.data;
         }
-        if (statusResp.data?.status === 'failed') {
+        if (status === 'failed') {
           const err = new Error(statusResp.data?.error || 'Job failed');
           err.details = statusResp.data;
           throw err;
@@ -355,6 +371,12 @@ router.post('/generate', auth, async (req, res) => {
       if (response.data?.video_url) {
         console.log('Lambda returned video_url:', response.data.video_url);
       }
+      if (response.data?.title) {
+        console.log('AI-generated title:', response.data.title);
+      }
+      if (response.data?.generated_code) {
+        console.log('Manim code generated:', response.data.generated_code.substring(0, 100) + '...');
+      }
 
       let finalData = response.data;
 
@@ -369,6 +391,12 @@ router.post('/generate', auth, async (req, res) => {
         console.log('Polling job status at:', statusUrl);
         finalData = await pollJobStatus(statusUrl, response.data.job_id, pollMaxMs);
         console.log('Final job status:', finalData.status, 'video_url:', finalData.video_url);
+        if (finalData.title) {
+          console.log('AI-generated title:', finalData.title);
+        }
+        if (finalData.generated_code) {
+          console.log('Manim code generated:', finalData.generated_code.substring(0, 100) + '...');
+        }
         finalData.status_url = statusUrl;
       } else if (response.data?.job_id) {
         // Ensure status_url is always present for clients to poll if needed
@@ -376,6 +404,19 @@ router.post('/generate', auth, async (req, res) => {
         finalData.status_url =
           response.data.status_url ||
           `${lambdaBase}/status/${response.data.job_id}`;
+      }
+
+      // Update session title with AI-generated title if provided
+      if (finalData.title) {
+        try {
+          await pool.query(
+            'UPDATE chat_sessions SET title = $1, updated_at = NOW() WHERE session_id = $2',
+            [finalData.title, currentSessionId]
+          );
+          console.log('Updated session title to:', finalData.title);
+        } catch (titleError) {
+          console.error('Failed to update session title:', titleError);
+        }
       }
 
       const tokenUsage = extractTokenUsage(finalData);
@@ -425,8 +466,8 @@ router.post('/generate', auth, async (req, res) => {
         ]
       );
 
-      // Add assistant message to history
-      const assistantContent = ASSISTANT_PLACEHOLDER;
+      // Add assistant message to history with a meaningful description
+      const assistantContent = `I generated a Manim animation for your request. The animation has been rendered successfully in ${selectedQuality} quality.`;
       await pool.query(
         'INSERT INTO chat_messages (session_id, role, content, generated_code, video_url, s3_key, quality) VALUES ($1, $2, $3, $4, $5, $6, $7)',
         [
@@ -461,6 +502,7 @@ router.post('/generate', auth, async (req, res) => {
         quality: selectedQuality,
         model: selectedModel,
         mode: selectedMode,
+        title: finalData.title,  // Include AI-generated title in response
         usage: {
           current: usageCount + 1,
           limit: monthlyLimit,
