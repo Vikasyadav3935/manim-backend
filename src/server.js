@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const path = require('path');
 require('dotenv').config();
 const pool = require('./config/database');
 
@@ -201,6 +202,22 @@ app.use(express.json());
 app.use((req, res, next) => {
   console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
   next();
+});
+
+// Serve static files (CSS, etc.) from public directory
+app.use(express.static(path.join(__dirname, '../public')));
+
+// Legal pages routes
+app.get('/privacy', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/privacy.html'));
+});
+
+app.get('/terms', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/terms.html'));
+});
+
+app.get('/delete-account', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/delete-account.html'));
 });
 
 // Health check endpoint
