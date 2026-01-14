@@ -15,7 +15,7 @@ const PLANS = [
       'Export to MP4',
     ],
     allowedQualities: ['480p'],
-    allowedModels: ['claude-sonnet-4-5'],
+    allowedModels: ['gemini-3-pro-preview'],
   },
   {
     id: 'pro',
@@ -77,20 +77,20 @@ const VIDEO_QUALITIES = [
 
 const MODELS = [
   {
-    value: 'claude-sonnet-4-5',
-    label: 'Claude Sonnet 4.5',
+    value: 'gemini-3-pro-preview',
+    label: 'Gemini 3 Pro Preview',
     description: 'Current',
     requiredPlan: 'free',
   },
   {
-    value: 'claude-opus-4-5',
-    label: 'Claude Opus 4.5',
+    value: 'claude-sonnet-4-5',
+    label: 'Claude Sonnet 4.5',
     description: 'Current',
     requiredPlan: 'pro',
   },
   {
-    value: 'gemini-3-pro-preview',
-    label: 'Gemini 3 Pro Preview',
+    value: 'claude-opus-4-5',
+    label: 'Claude Opus 4.5',
     description: 'Current',
     requiredPlan: 'pro',
   },
