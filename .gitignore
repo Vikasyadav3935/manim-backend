@@ -6,3 +6,7 @@ build/
 .vscode/
 .env
 .env.example
+storage/
+.venv-manim/
+manim_worker/__pycache__/
+manim_worker/.venv/

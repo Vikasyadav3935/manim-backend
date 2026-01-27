@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
+const fs = require('fs');
 require('dotenv').config();
 const pool = require('./config/database');
 
@@ -15,6 +16,16 @@ const reportRoutes = require('./routes/reports');
 
 const app = express();
 app.disable('x-powered-by');
+
+if (process.env.TRUST_PROXY === 'true') {
+  app.set('trust proxy', 1);
+}
+
+const normalizePublicPath = (value) => {
+  if (!value) return '/media';
+  const trimmed = value.startsWith('/') ? value : `/${value}`;
+  return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+};
 
 // Basic request hardening: quickly drop common scanner/probing paths
 const BLOCKED_PATHS = [
@@ -197,6 +208,14 @@ const ensureSchema = async () => {
 // Middleware
 app.use(cors());
 app.use(express.json());
+
+const mediaDir = process.env.VIDEO_STORAGE_DIR
+  ? path.resolve(process.env.VIDEO_STORAGE_DIR)
+  : path.join(__dirname, '../storage/videos');
+fs.mkdirSync(mediaDir, { recursive: true });
+const mediaPath = normalizePublicPath(process.env.VIDEO_PUBLIC_PATH || '/media');
+app.use(mediaPath, express.static(mediaDir));
+
 
 // Request logging
 app.use((req, res, next) => {

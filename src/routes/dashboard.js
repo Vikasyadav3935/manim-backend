@@ -11,90 +11,90 @@ const sessions = new Map();
 
 // Authentication middleware for API endpoints
 const requireAuth = (req, res, next) => {
-  const sessionId = req.headers['x-session-id'] || req.query.sessionId;
+    const sessionId = req.headers['x-session-id'] || req.query.sessionId;
 
-  if (!sessionId || !sessions.has(sessionId)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
+    if (!sessionId || !sessions.has(sessionId)) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
 
-  next();
+    next();
 };
 
 // Authentication middleware for HTML pages (redirects to login)
 const requireAuthPage = (req, res, next) => {
-  const sessionId = req.query.sessionId;
+    const sessionId = req.query.sessionId;
 
-  if (!sessionId || !sessions.has(sessionId)) {
-    return res.redirect('/dashboard/login');
-  }
+    if (!sessionId || !sessions.has(sessionId)) {
+        return res.redirect('/dashboard/login');
+    }
 
-  next();
+    next();
 };
 
 // Login endpoint
 router.post('/api/dashboard/login', (req, res) => {
-  const { email, password } = req.body;
+    const { email, password } = req.body;
 
-  if (email === ADMIN_EMAIL && password === ADMIN_PASSWORD) {
-    const sessionId = Math.random().toString(36).substring(2) + Date.now().toString(36);
-    sessions.set(sessionId, { email, loginTime: Date.now() });
+    if (email === ADMIN_EMAIL && password === ADMIN_PASSWORD) {
+        const sessionId = Math.random().toString(36).substring(2) + Date.now().toString(36);
+        sessions.set(sessionId, { email, loginTime: Date.now() });
 
-    // Auto-expire session after 24 hours
-    setTimeout(() => sessions.delete(sessionId), 24 * 60 * 60 * 1000);
+        // Auto-expire session after 24 hours
+        setTimeout(() => sessions.delete(sessionId), 24 * 60 * 60 * 1000);
 
-    res.json({ sessionId, success: true });
-  } else {
-    res.status(401).json({ error: 'Invalid credentials' });
-  }
+        res.json({ sessionId, success: true });
+    } else {
+        res.status(401).json({ error: 'Invalid credentials' });
+    }
 });
 
 // Logout endpoint
 router.post('/api/dashboard/logout', (req, res) => {
-  const sessionId = req.headers['x-session-id'] || req.body.sessionId;
-  if (sessionId) {
-    sessions.delete(sessionId);
-  }
-  res.json({ success: true });
+    const sessionId = req.headers['x-session-id'] || req.body.sessionId;
+    if (sessionId) {
+        sessions.delete(sessionId);
+    }
+    res.json({ success: true });
 });
 
 // Get all database data for dashboard (now protected)
 router.get('/api/dashboard/data', requireAuth, async (req, res) => {
-  try {
-    // Fetch data from all tables including content_reports
-    const [users, usage, subscriptions, modelUsage, contentReports] = await Promise.all([
-      pool.query('SELECT * FROM users ORDER BY created_at DESC'),
-      pool.query('SELECT * FROM usage ORDER BY created_at DESC LIMIT 100'),
-      pool.query('SELECT * FROM subscriptions ORDER BY created_at DESC'),
-      pool.query('SELECT * FROM model_usage ORDER BY created_at DESC LIMIT 200'),
-      pool.query('SELECT * FROM content_reports ORDER BY created_at DESC').catch(() => ({ rows: [] }))
-    ]);
+    try {
+        // Fetch data from all tables including content_reports
+        const [users, usage, subscriptions, modelUsage, contentReports] = await Promise.all([
+            pool.query('SELECT * FROM users ORDER BY created_at DESC'),
+            pool.query('SELECT * FROM usage ORDER BY created_at DESC LIMIT 100'),
+            pool.query('SELECT * FROM subscriptions ORDER BY created_at DESC'),
+            pool.query('SELECT * FROM model_usage ORDER BY created_at DESC LIMIT 200'),
+            pool.query('SELECT * FROM content_reports ORDER BY created_at DESC').catch(() => ({ rows: [] }))
+        ]);
 
-    res.json({
-      users: users.rows.map(({ password, ...rest }) => rest),
-      usage: usage.rows,
-      subscriptions: subscriptions.rows,
-      modelUsage: modelUsage.rows,
-      contentReports: contentReports.rows
-    });
-  } catch (error) {
-    console.error('Error fetching dashboard data:', error);
-    res.status(500).json({ error: 'Failed to fetch data' });
-  }
+        res.json({
+            users: users.rows.map(({ password, ...rest }) => rest),
+            usage: usage.rows,
+            subscriptions: subscriptions.rows,
+            modelUsage: modelUsage.rows,
+            contentReports: contentReports.rows
+        });
+    } catch (error) {
+        console.error('Error fetching dashboard data:', error);
+        res.status(500).json({ error: 'Failed to fetch data' });
+    }
 });
 
 // Admin: Revoke a user's subscription (now protected)
 router.post('/api/dashboard/users/:userId/revoke-subscription', requireAuth, async (req, res) => {
-  const userId = Number.parseInt(req.params.userId, 10);
-  if (!Number.isFinite(userId)) {
-    return res.status(400).json({ error: 'Invalid userId' });
-  }
+    const userId = Number.parseInt(req.params.userId, 10);
+    if (!Number.isFinite(userId)) {
+        return res.status(400).json({ error: 'Invalid userId' });
+    }
 
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
 
-    const updatedUser = await client.query(
-      `UPDATE users
+        const updatedUser = await client.query(
+            `UPDATE users
        SET subscription_tier = 'free',
            subscription_status = 'revoked',
            updated_at = CURRENT_TIMESTAMP
@@ -111,41 +111,41 @@ router.post('/api/dashboard/users/:userId/revoke-subscription', requireAuth, asy
                  subscription_product_id,
                  created_at,
                  updated_at`,
-      [userId]
-    );
+            [userId]
+        );
 
-    if (updatedUser.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'User not found' });
-    }
+        if (updatedUser.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'User not found' });
+        }
 
-    await client.query(
-      `UPDATE subscriptions
+        await client.query(
+            `UPDATE subscriptions
        SET status = 'revoked',
            updated_at = CURRENT_TIMESTAMP
        WHERE user_id = $1
          AND (status IS NULL OR status NOT IN ('expired', 'revoked'))`,
-      [userId]
-    );
+            [userId]
+        );
 
-    await client.query('COMMIT');
-    res.json({ success: true, user: updatedUser.rows[0] });
-  } catch (error) {
-    try {
-      await client.query('ROLLBACK');
-    } catch (rollbackError) {
-      console.error('Error rolling back revoke transaction:', rollbackError);
+        await client.query('COMMIT');
+        res.json({ success: true, user: updatedUser.rows[0] });
+    } catch (error) {
+        try {
+            await client.query('ROLLBACK');
+        } catch (rollbackError) {
+            console.error('Error rolling back revoke transaction:', rollbackError);
+        }
+        console.error('Error revoking subscription:', error);
+        res.status(500).json({ error: 'Failed to revoke subscription' });
+    } finally {
+        client.release();
     }
-    console.error('Error revoking subscription:', error);
-    res.status(500).json({ error: 'Failed to revoke subscription' });
-  } finally {
-    client.release();
-  }
 });
 
 // Serve the login page
 router.get('/dashboard/login', (req, res) => {
-  res.send(`
+    res.send(`
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -296,7 +296,7 @@ router.get('/dashboard/login', (req, res) => {
 
 // Serve the dashboard HTML page
 router.get('/dashboard', requireAuthPage, (req, res) => {
-  res.send(`
+    res.send(`
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -557,44 +557,109 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
         </div>
 
         <div class="section">
-            <h2>Users</h2>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 10px; border-bottom: 2px solid #667eea;">
+                <h2 style="margin-bottom: 0; padding-bottom: 0; border-bottom: none;">Users</h2>
+                <button class="action-btn" style="background: #2196f3; color: white; padding: 6px 12px; font-weight: normal;" onclick="downloadCSV('users')">Download CSV</button>
+            </div>
             <div id="usersTable"></div>
         </div>
 
         <div class="section">
-            <h2>Subscriptions</h2>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 10px; border-bottom: 2px solid #667eea;">
+                <h2 style="margin-bottom: 0; padding-bottom: 0; border-bottom: none;">Subscriptions</h2>
+                <button class="action-btn" style="background: #2196f3; color: white; padding: 6px 12px; font-weight: normal;" onclick="downloadCSV('subscriptions')">Download CSV</button>
+            </div>
             <div id="subscriptionsTable"></div>
         </div>
 
         <div class="section">
-            <h2>Model Token Usage</h2>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 10px; border-bottom: 2px solid #667eea;">
+                <h2 style="margin-bottom: 0; padding-bottom: 0; border-bottom: none;">Model Token Usage</h2>
+                <button class="action-btn" style="background: #2196f3; color: white; padding: 6px 12px; font-weight: normal;" onclick="downloadCSV('modelUsage')">Download CSV</button>
+            </div>
             <div id="modelUsageTable"></div>
         </div>
 
         <div class="section">
-            <h2>Recent Usage (Last 100)</h2>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 10px; border-bottom: 2px solid #667eea;">
+                <h2 style="margin-bottom: 0; padding-bottom: 0; border-bottom: none;">Recent Usage (Last 100)</h2>
+                <button class="action-btn" style="background: #2196f3; color: white; padding: 6px 12px; font-weight: normal;" onclick="downloadCSV('usage')">Download CSV</button>
+            </div>
             <div id="usageTable"></div>
         </div>
 
         <div class="section">
-            <h2>Content Reports</h2>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 10px; border-bottom: 2px solid #667eea;">
+                <h2 style="margin-bottom: 0; padding-bottom: 0; border-bottom: none;">Content Reports</h2>
+                <button class="action-btn" style="background: #2196f3; color: white; padding: 6px 12px; font-weight: normal;" onclick="downloadCSV('contentReports')">Download CSV</button>
+            </div>
             <div id="contentReportsTable"></div>
         </div>
     </div>
 
     <script>
-        // Check authentication on load
         const urlParams = new URLSearchParams(window.location.search);
         let sessionId = urlParams.get('sessionId') || localStorage.getItem('dashboardSessionId');
 
-	        if (!sessionId) {
-	            window.location.href = '/dashboard/login';
-	        } else {
-	            // Store in localStorage for API calls
-	            localStorage.setItem('dashboardSessionId', sessionId);
-	        }
+        if (!sessionId) {
+            window.location.href = '/dashboard/login';
+        } else {
+            localStorage.setItem('dashboardSessionId', sessionId);
+        }
 
-	        let currentUsers = [];
+        let currentUsers = [];
+        let dashboardData = {
+            users: [],
+            subscriptions: [],
+            modelUsage: [],
+            usage: [],
+            contentReports: []
+        };
+
+        function escapeCsvValue(value) {
+            if (value === null || value === undefined) return '';
+            if (typeof value === 'object') {
+                try {
+                    value = JSON.stringify(value);
+                } catch (e) {
+                    value = '';
+                }
+            }
+            value = String(value);
+            if (/[",
+]/.test(value)) {
+                value = '"' + value.replace(/"/g, '""') + '"';
+            }
+            return value;
+        }
+
+        function downloadCSV(type) {
+            const data = dashboardData[type];
+            if (!data || data.length === 0) {
+                alert('No data to download');
+                return;
+            }
+
+            const headers = Object.keys(data[0]);
+            const rows = data.map(row => headers.map(fieldName => {
+                return escapeCsvValue(row[fieldName]);
+            }).join(','));
+
+            const csvContent = [headers.join(','), ...rows].join('
+');
+
+            const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+            const link = document.createElement('a');
+            if (link.download !== undefined) {
+                const url = URL.createObjectURL(blob);
+                link.setAttribute('href', url);
+                link.setAttribute('download', type + '_' + new Date().toISOString().split('T')[0] + '.csv');
+                link.style.visibility = 'hidden';
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+            }
+        }
 
         function logout() {
             fetch('/api/dashboard/logout', {
@@ -623,7 +688,7 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
 
             let html = '<table><thead><tr>';
             columns.forEach(col => {
-                html += \`<th>\${col.label}</th>\`;
+                html += '<th>' + col.label + '</th>';
             });
             html += '</tr></thead><tbody>';
 
@@ -635,9 +700,9 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                     if (col.format === 'date') {
                         value = formatDate(value);
                     } else if (col.format === 'boolean') {
-                        value = value ?
-                            '<span class="badge badge-active">Active</span>' :
-                            '<span class="badge badge-inactive">Inactive</span>';
+                        value = value
+                            ? '<span class="badge badge-active">Active</span>'
+                            : '<span class="badge badge-inactive">Inactive</span>';
                     } else if (col.format === 'plan') {
                         const plan = (value || '').toString().toLowerCase();
                         if (plan === 'pro') {
@@ -682,7 +747,7 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                         value = 'N/A';
                     }
 
-                    html += \`<td>\${value}</td>\`;
+                    html += '<td>' + value + '</td>';
                 });
                 html += '</tr>';
             });
@@ -700,7 +765,9 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
         async function revokeUserSubscription(userId) {
             const label = getUserLabel(userId);
             const confirmed = confirm(
-                'Revoke subscription for ' + label + '?\\n\\nThis will set subscription tier to FREE and status to REVOKED.'
+                'Revoke subscription for ' + label + '?
+
+This will set subscription tier to FREE and status to REVOKED.'
             );
             if (!confirmed) return;
 
@@ -753,7 +820,12 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                 const subscriptions = data.subscriptions || [];
                 const contentReports = data.contentReports || [];
 
-                // Update stats
+                dashboardData.users = users;
+                dashboardData.subscriptions = subscriptions;
+                dashboardData.modelUsage = modelUsage;
+                dashboardData.usage = usage;
+                dashboardData.contentReports = contentReports;
+
                 document.getElementById('totalUsers').textContent = users.length;
                 const nowMs = Date.now();
                 const paidAccessUsers = users.filter(user => {
@@ -773,7 +845,6 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                 document.getElementById('totalSubscriptions').textContent = subscriptions.length;
                 document.getElementById('totalReports').textContent = contentReports.length;
 
-                // Users table
                 document.getElementById('usersTable').innerHTML = createTable(users, [
                     { key: 'id', label: 'ID' },
                     { key: 'email', label: 'Email' },
@@ -796,7 +867,6 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                     { key: 'created_at', label: 'Created At', format: 'date' }
                 ]);
 
-                // Subscriptions table
                 document.getElementById('subscriptionsTable').innerHTML = createTable(subscriptions, [
                     { key: 'id', label: 'ID' },
                     { key: 'user_id', label: 'User ID' },
@@ -812,7 +882,6 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                     { key: 'updated_at', label: 'Updated', format: 'date' }
                 ]);
 
-                // Model usage table
                 document.getElementById('modelUsageTable').innerHTML = createTable(modelUsage, [
                     { key: 'id', label: 'ID' },
                     { key: 'user_id', label: 'User ID' },
@@ -824,7 +893,6 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                     { key: 'created_at', label: 'Created At', format: 'date' }
                 ]);
 
-                // Usage table
                 document.getElementById('usageTable').innerHTML = createTable(usage, [
                     { key: 'id', label: 'ID' },
                     { key: 'user_id', label: 'User ID' },
@@ -835,7 +903,6 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
                     { key: 'created_at', label: 'Created At', format: 'date' }
                 ]);
 
-                // Content Reports table
                 document.getElementById('contentReportsTable').innerHTML = createTable(contentReports, [
                     { key: 'id', label: 'ID' },
                     { key: 'user_id', label: 'User ID' },
@@ -855,7 +922,6 @@ router.get('/dashboard', requireAuthPage, (req, res) => {
             }
         }
 
-        // Load data on page load
         loadData();
     </script>
 </body>

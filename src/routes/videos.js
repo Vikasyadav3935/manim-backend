@@ -1,5 +1,8 @@
 const express = require('express');
 const axios = require('axios');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 const pool = require('../config/database');
 const auth = require('../middleware/auth');
 const { v4: uuidv4 } = require('uuid');
@@ -24,6 +27,189 @@ const ALL_VALID_MODELS = Array.from(
   new Set(PLANS.flatMap(plan => plan.allowedModels || []))
 );
 
+const MANIM_RENDER_BACKEND = (process.env.MANIM_RENDER_BACKEND || 'lambda').toLowerCase();
+const USE_LOCAL_RENDER = MANIM_RENDER_BACKEND === 'local';
+
+const LOCAL_MAX_CONCURRENT = Math.max(
+  1,
+  parseInt(process.env.MANIM_LOCAL_MAX_CONCURRENT || '1')
+);
+let localActive = 0;
+const localQueue = [];
+
+const VIDEO_STORAGE_DIR = path.resolve(
+  process.env.VIDEO_STORAGE_DIR || path.join(__dirname, '..', '..', 'storage', 'videos')
+);
+
+const normalizePublicPath = (value) => {
+  if (!value) return '/media';
+  const trimmed = value.startsWith('/') ? value : `/${value}`;
+  return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+};
+
+const VIDEO_PUBLIC_PATH = normalizePublicPath(process.env.VIDEO_PUBLIC_PATH || '/media');
+
+const getPublicBaseUrl = (req) => {
+  const base = process.env.PUBLIC_BASE_URL;
+  if (base) return base.replace(/\/$/, '');
+  return `${req.protocol}://${req.get('host')}`;
+};
+
+const buildVideoUrl = (req, filename) =>
+  `${getPublicBaseUrl(req)}${VIDEO_PUBLIC_PATH}/${encodeURIComponent(filename)}`;
+
+const ensureVideoStorageDir = async () => {
+  await fs.promises.mkdir(VIDEO_STORAGE_DIR, { recursive: true });
+};
+
+const acquireLocalSlot = () =>
+  new Promise(resolve => {
+    if (localActive < LOCAL_MAX_CONCURRENT) {
+      localActive += 1;
+      resolve();
+      return;
+    }
+    localQueue.push(resolve);
+  });
+
+const releaseLocalSlot = () => {
+  localActive = Math.max(0, localActive - 1);
+  if (localQueue.length > 0) {
+    localActive += 1;
+    const next = localQueue.shift();
+    next();
+  }
+};
+
+const withLocalSlot = async (fn) => {
+  await acquireLocalSlot();
+  try {
+    return await fn();
+  } finally {
+    releaseLocalSlot();
+  }
+};
+
+const parseWorkerOutput = (stdout) => {
+  const lines = stdout.trim().split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      return JSON.parse(lines[i]);
+    } catch (err) {
+      // ignore non-JSON lines
+    }
+  }
+  throw new Error('Failed to parse manim worker output');
+};
+
+const runLocalWorker = (payload) =>
+  new Promise((resolve, reject) => {
+    const pythonBin = process.env.MANIM_PYTHON_BIN || 'python3';
+    const scriptPath = process.env.MANIM_WORKER_SCRIPT ||
+      path.join(__dirname, '..', '..', 'manim_worker', 'run_generate.py');
+
+    if (!fs.existsSync(scriptPath)) {
+      const err = new Error(`Manim worker script not found: ${scriptPath}`);
+      err.code = 'MANIM_WORKER_NOT_FOUND';
+      reject(err);
+      return;
+    }
+
+    const env = { ...process.env, PYTHONUNBUFFERED: '1' };
+    const timeoutMs = parseInt(process.env.MANIM_WORKER_TIMEOUT_MS || '0');
+    const proc = spawn(pythonBin, [scriptPath], {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: path.dirname(scriptPath)
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let timeout;
+
+    if (timeoutMs > 0) {
+      timeout = setTimeout(() => {
+        proc.kill('SIGKILL');
+        const err = new Error('Manim worker timed out');
+        err.details = { timeoutMs };
+        reject(err);
+      }, timeoutMs);
+    }
+
+    proc.stdout.on('data', chunk => {
+      stdout += chunk.toString();
+    });
+    proc.stderr.on('data', chunk => {
+      stderr += chunk.toString();
+    });
+
+    proc.on('error', (err) => {
+      if (timeout) clearTimeout(timeout);
+      const error = new Error('Failed to start manim worker');
+      error.details = { message: err.message };
+      reject(error);
+    });
+
+    proc.on('close', (code) => {
+      if (timeout) clearTimeout(timeout);
+      if (!stdout.trim()) {
+        const err = new Error('Manim worker returned empty output');
+        err.details = { stderr, code };
+        reject(err);
+        return;
+      }
+
+      let data;
+      try {
+        data = parseWorkerOutput(stdout);
+      } catch (parseErr) {
+        const err = new Error('Failed to parse manim worker output');
+        err.details = { stderr, stdout };
+        reject(err);
+        return;
+      }
+
+      if (code !== 0 || data.error) {
+        const err = new Error(data.error || `Manim worker failed (code ${code})`);
+        err.details = { ...data, stderr, code };
+        reject(err);
+        return;
+      }
+
+      resolve(data);
+    });
+
+    proc.stdin.write(JSON.stringify(payload));
+    proc.stdin.end();
+  });
+
+const hydrateLocalVideo = async (data, req) => {
+  if (!data) {
+    throw new Error('Manim worker returned empty response');
+  }
+
+  let videoPath = data.video_path;
+  let filename = data.video_filename || (videoPath ? path.basename(videoPath) : null);
+
+  if (!videoPath && data.video_base64) {
+    filename = filename || `manim-${data.job_id || Date.now()}.mp4`;
+    videoPath = path.join(VIDEO_STORAGE_DIR, filename);
+    const buffer = Buffer.from(data.video_base64, 'base64');
+    await fs.promises.writeFile(videoPath, buffer);
+  }
+
+  if (!videoPath || !filename) {
+    throw new Error('Manim worker did not return a video file');
+  }
+
+  const videoUrl = buildVideoUrl(req, filename);
+  return {
+    ...data,
+    video_url: videoUrl,
+    s3_key: `${VIDEO_PUBLIC_PATH}/${filename}`
+  };
+};
+
 const getLambdaBaseUrl = () =>
   (process.env.LAMBDA_API_URL || '').replace(/\/generate\/?$/, '');
 
@@ -47,10 +233,18 @@ const toIntOrNull = (value) => {
 const extractTokenUsage = (data = {}) => {
   const usage = data.token_usage || data.usage || data.tokens || {};
   const promptTokens = toIntOrNull(
-    usage.prompt_tokens ?? usage.prompt ?? data.prompt_tokens
+    usage.prompt_tokens ??
+    usage.prompt ??
+    data.prompt_tokens ??
+    usage.input_tokens ??
+    data.input_tokens
   );
   const completionTokens = toIntOrNull(
-    usage.completion_tokens ?? usage.completion ?? data.completion_tokens
+    usage.completion_tokens ??
+    usage.completion ??
+    data.completion_tokens ??
+    usage.output_tokens ??
+    data.output_tokens
   );
   const totalTokens = toIntOrNull(
     usage.total_tokens ??
@@ -328,16 +522,15 @@ router.post('/generate', auth, async (req, res) => {
       throw err;
     };
 
-    // Call Lambda API with session context and quality
+    // Call render backend (local worker or Lambda)
     try {
-      const lambdaHeaders = buildLambdaHeaders();
       const defaultPollMs = 600000; // default 10 minutes for generation
       const pollMaxMs = parseInt(process.env.LAMBDA_STATUS_TIMEOUT_MS || `${defaultPollMs}`);
 
       // Always use database subscription tier (never trust client-provided substype)
       const effectiveSubtype = subscriptionTier === 'pro' ? 'pro' : 'free';
 
-      const lambdaPayload = {
+      const renderPayload = {
         prompt,
         session_id: currentSessionId,
         user_id: req.user.userId,
@@ -348,62 +541,88 @@ router.post('/generate', auth, async (req, res) => {
         substype: effectiveSubtype
       };
 
-      console.log('Calling Lambda with payload:', {
-        ...lambdaPayload,
-        prompt: `[${prompt.length} chars]`
-      });
+      let finalData;
 
-      const lambdaBase = getLambdaBaseUrl();
-      const response = await axios.post(
-        process.env.LAMBDA_API_URL,
-        lambdaPayload,
-        {
-          headers: lambdaHeaders,
-          timeout: 180000 // 3 minutes timeout for higher quality
+      if (USE_LOCAL_RENDER) {
+        await ensureVideoStorageDir();
+        console.log('Running local Manim worker with payload:', {
+          ...renderPayload,
+          prompt: `[${prompt.length} chars]`
+        });
+
+        finalData = await withLocalSlot(async () => {
+          const workerData = await runLocalWorker({
+            ...renderPayload,
+            output_dir: VIDEO_STORAGE_DIR
+          });
+          return hydrateLocalVideo(workerData, req);
+        });
+      } else {
+        const lambdaHeaders = buildLambdaHeaders();
+        if (!process.env.LAMBDA_API_URL) {
+          throw new Error('LAMBDA_API_URL is not configured');
         }
-      );
 
-      console.log('Lambda response status:', response.status);
-      console.log('Lambda response data keys:', Object.keys(response.data || {}));
-      if (response.data?.compute_type) {
-        console.log(`🚀 Video generation using: ${response.data.compute_type.toUpperCase()} compute (quality: ${selectedQuality})`);
-      }
-      if (response.data?.video_url) {
-        console.log('Lambda returned video_url:', response.data.video_url);
-      }
-      if (response.data?.title) {
-        console.log('AI-generated title:', response.data.title);
-      }
-      if (response.data?.generated_code) {
-        console.log('Manim code generated:', response.data.generated_code.substring(0, 100) + '...');
-      }
+        console.log('Calling Lambda with payload:', {
+          ...renderPayload,
+          prompt: `[${prompt.length} chars]`
+        });
 
-      let finalData = response.data;
-
-      // If Lambda responds with async job info, poll the status endpoint
-      if (!response.data?.video_url && (response.data?.status_url || response.data?.job_id)) {
-        const rawStatusUrl = response.data.status_url;
-        const statusUrl = rawStatusUrl
-          ? rawStatusUrl.startsWith('http')
-            ? rawStatusUrl
-            : `${lambdaBase}${rawStatusUrl.startsWith('/') ? '' : '/'}${rawStatusUrl}`
-          : `${lambdaBase}/status/${response.data.job_id}`;
-        console.log('Polling job status at:', statusUrl);
-        finalData = await pollJobStatus(statusUrl, response.data.job_id, pollMaxMs);
-        console.log('Final job status:', finalData.status, 'video_url:', finalData.video_url);
-        if (finalData.title) {
-          console.log('AI-generated title:', finalData.title);
-        }
-        if (finalData.generated_code) {
-          console.log('Manim code generated:', finalData.generated_code.substring(0, 100) + '...');
-        }
-        finalData.status_url = statusUrl;
-      } else if (response.data?.job_id) {
-        // Ensure status_url is always present for clients to poll if needed
         const lambdaBase = getLambdaBaseUrl();
-        finalData.status_url =
-          response.data.status_url ||
-          `${lambdaBase}/status/${response.data.job_id}`;
+        const response = await axios.post(
+          process.env.LAMBDA_API_URL,
+          renderPayload,
+          {
+            headers: lambdaHeaders,
+            timeout: 180000 // 3 minutes timeout for higher quality
+          }
+        );
+
+        console.log('Lambda response status:', response.status);
+        console.log('Lambda response data keys:', Object.keys(response.data || {}));
+        if (response.data?.compute_type) {
+          console.log(`🚀 Video generation using: ${response.data.compute_type.toUpperCase()} compute (quality: ${selectedQuality})`);
+        }
+        if (response.data?.video_url) {
+          console.log('Lambda returned video_url:', response.data.video_url);
+        }
+        if (response.data?.title) {
+          console.log('AI-generated title:', response.data.title);
+        }
+        if (response.data?.generated_code) {
+          console.log('Manim code generated:', response.data.generated_code.substring(0, 100) + '...');
+        }
+
+        finalData = response.data;
+
+        if (finalData?.video_path && !finalData.video_url) {
+          finalData = await hydrateLocalVideo(finalData, req);
+        }
+
+        // If Lambda responds with async job info, poll the status endpoint
+        if (!finalData?.video_url && (response.data?.status_url || response.data?.job_id)) {
+          const rawStatusUrl = response.data.status_url;
+          const statusUrl = rawStatusUrl
+            ? rawStatusUrl.startsWith('http')
+              ? rawStatusUrl
+              : `${lambdaBase}${rawStatusUrl.startsWith('/') ? '' : '/'}${rawStatusUrl}`
+            : `${lambdaBase}/status/${response.data.job_id}`;
+          console.log('Polling job status at:', statusUrl);
+          finalData = await pollJobStatus(statusUrl, response.data.job_id, pollMaxMs);
+          console.log('Final job status:', finalData.status, 'video_url:', finalData.video_url);
+          if (finalData.title) {
+            console.log('AI-generated title:', finalData.title);
+          }
+          if (finalData.generated_code) {
+            console.log('Manim code generated:', finalData.generated_code.substring(0, 100) + '...');
+          }
+          finalData.status_url = statusUrl;
+        } else if (response.data?.job_id) {
+          // Ensure status_url is always present for clients to poll if needed
+          finalData.status_url =
+            response.data.status_url ||
+            `${lambdaBase}/status/${response.data.job_id}`;
+        }
       }
 
       // Update session title with AI-generated title if provided
@@ -502,27 +721,30 @@ router.post('/generate', auth, async (req, res) => {
         quality: selectedQuality,
         model: selectedModel,
         mode: selectedMode,
-        title: finalData.title,  // Include AI-generated title in response
+        title: finalData.title,
         usage: {
           current: usageCount + 1,
           limit: monthlyLimit,
           remaining: Math.max(0, monthlyLimit - usageCount - 1)
         }
       });
-    } catch (lambdaError) {
-      console.error('Lambda API error:', lambdaError.message);
-      if (lambdaError.response) {
-        console.error('Lambda status:', lambdaError.response.status);
-        console.error('Lambda data:', lambdaError.response.data);
+    } catch (renderError) {
+      console.error(`${USE_LOCAL_RENDER ? 'Local worker' : 'Lambda'} API error:`, renderError.message);
+      if (renderError.response) {
+        console.error('Lambda status:', renderError.response.status);
+        console.error('Lambda data:', renderError.response.data);
       }
 
       const lambdaBase = getLambdaBaseUrl();
       const fallbackJobId =
-        lambdaError.response?.data?.job_id || lambdaError.details?.job_id;
-      const statusUrl =
-        lambdaError.response?.data?.status_url ||
-        lambdaError.details?.status_url ||
-        (fallbackJobId ? `${lambdaBase}/status/${fallbackJobId}` : undefined);
+        renderError.response?.data?.job_id || renderError.details?.job_id;
+      const statusUrl = !USE_LOCAL_RENDER
+        ? (
+          renderError.response?.data?.status_url ||
+          renderError.details?.status_url ||
+          (fallbackJobId ? `${lambdaBase}/status/${fallbackJobId}` : undefined)
+        )
+        : undefined;
 
       // Track failed attempt
       await pool.query(
@@ -530,11 +752,11 @@ router.post('/generate', auth, async (req, res) => {
         [req.user.userId, currentSessionId, prompt, selectedQuality, 'failed']
       );
 
-      res.status(lambdaError.response?.status || 500).json({
+      res.status(renderError.response?.status || 500).json({
         error: 'Video generation failed',
-        message: lambdaError.response?.data?.error || lambdaError.message,
+        message: renderError.response?.data?.error || renderError.message,
         session_id: currentSessionId,
-        details: lambdaError.response?.data || lambdaError.details,
+        details: renderError.response?.data || renderError.details,
         job_id: fallbackJobId,
         status_url: statusUrl
       });
@@ -547,6 +769,12 @@ router.post('/generate', auth, async (req, res) => {
 
 // Proxy job status for clients (includes stage/progress)
 router.get('/status/:jobId', auth, async (req, res) => {
+  if (USE_LOCAL_RENDER) {
+    return res.status(400).json({
+      error: 'Status polling is not available in local render mode'
+    });
+  }
+
   const { jobId } = req.params;
   const lambdaBase = getLambdaBaseUrl();
   const statusUrl = `${lambdaBase}/status/${jobId}`;
