@@ -50,7 +50,7 @@ def main() -> int:
             raise ValueError("Missing required field: prompt")
 
         quality = payload.get("quality", "480p")
-        model = payload.get("model", "claude-sonnet-4-5")
+        model = payload.get("model", "gemini-3-pro-preview")
         mode = payload.get("mode", "landscape")
         conversation_history = payload.get("conversation_history") or []
 

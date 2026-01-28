@@ -34,17 +34,7 @@ const PLANS = [
       'Export to MP4 & GIF',
     ],
     allowedQualities: ['480p', '720p', '1080p', '4k'],
-    allowedModels: [
-      'claude-sonnet-4-5',
-      'claude-opus-4-5',
-      // Gemini (accept both legacy and current IDs)
-      'gemini-3-pro',
-      'gemini-3-pro-preview',
-      // OpenAI (accept both legacy and current IDs)
-      'gpt-5.1',
-      'gpt-5.1-chat-latest',
-      'gpt-5.2-pro',
-    ],
+    allowedModels: ['gemini-3-pro-preview'],
   },
 ];
 
@@ -82,25 +72,8 @@ const MODELS = [
     description: 'Current',
     requiredPlan: 'free',
   },
-  {
-    value: 'claude-sonnet-4-5',
-    label: 'Claude Sonnet 4.5',
-    description: 'Current',
-    requiredPlan: 'pro',
-  },
-  {
-    value: 'claude-opus-4-5',
-    label: 'Claude Opus 4.5',
-    description: 'Current',
-    requiredPlan: 'pro',
-  },
-  {
-    value: 'gpt-5.2-pro',
-    label: 'GPT-5.2 Pro',
-    description: 'Current',
-    requiredPlan: 'pro',
-  },
 ];
+
 
 const PLAN_LIMITS = {
   free: 2,

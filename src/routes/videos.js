@@ -338,7 +338,7 @@ router.post('/generate', auth, async (req, res) => {
     const selectedQuality = ALL_VALID_QUALITIES.includes(quality) ? quality : '480p';
 
     // Validate model
-    const selectedModel = ALL_VALID_MODELS.includes(model) ? model : 'gemini-3-pro-preview';
+    const selectedModel = 'gemini-3-pro-preview';
 
     // Get user's subscription tier from database (authoritative source)
     const planContext = await getUserPlanContext(req.user.userId);
@@ -393,7 +393,7 @@ router.post('/generate', auth, async (req, res) => {
       });
     }
 
-    const allowedModels = planDetails.allowedModels || ['claude-sonnet-4-5'];
+    const allowedModels = planDetails.allowedModels || ['gemini-3-pro-preview'];
     if (!allowedModels.includes(selectedModel)) {
       return res.status(403).json({
         error: 'Upgrade required for selected model',

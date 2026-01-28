@@ -1,406 +1,123 @@
 import os
 import logging
-import re
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
 
-import anthropic
+logger = logging.getLogger(__name__)
 
-logger = logging.getLogger()
-
-# API Keys
-ANTHROPIC_API_KEY = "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"
-GOOGLE_API_KEY = "AIzaSyClDNTzaLpcVdwXXI-jx1Xp4eIuY79oQP4" # For Gemini
-OPENAI_API_KEY = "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"  # For ChatGPT
+GOOGLE_API_KEY = os.environ.get('GOOGLE_API_KEY')
+DEFAULT_GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3-pro-preview')
 
 
 def extract_python_code(raw_response: str) -> str:
     """
-    Robustly extract Python code from AI response, handling various formats
-
-    Args:
-        raw_response: Raw text response from AI model
-
-    Returns:
-        Clean Python code string
+    Extract Python code from model output.
     """
     code = raw_response.strip()
 
-    # Remove markdown code blocks
     if "```python" in code:
         code = code.split("```python", 1)[1].split("```", 1)[0].strip()
     elif "```" in code:
         code = code.split("```", 1)[1].split("```", 1)[0].strip()
 
-    # Remove any leading non-code text (explanations, preambles)
-    # Look for the start of actual Python code
     lines = code.split('\n')
     code_start_idx = 0
-
     for i, line in enumerate(lines):
         stripped = line.strip()
-        # Python code should start with import, from, class, or def
         if stripped.startswith(('import ', 'from ', 'class ', 'def ', '#')):
             code_start_idx = i
             break
 
     code = '\n'.join(lines[code_start_idx:]).strip()
-
-    # Validate it looks like Python code
     if not code:
-        raise ValueError("Extracted code is empty")
+        raise ValueError('Extracted code is empty')
 
-    if not any(keyword in code for keyword in ['from manim import', 'import manim', 'class GeneratedScene']):
-        logger.warning(f"Extracted code doesn't look like Manim code. First 100 chars: {code[:100]}")
+    if 'class GeneratedScene' not in code:
+        logger.warning('Extracted code may not include GeneratedScene class')
 
     return code
 
 
-def generate_manim_code(prompt: str, model: str = 'claude-sonnet-4-5', conversation_history: Optional[List[Dict[str, str]]] = None, mode: str = 'landscape') -> tuple:
+def generate_manim_code(
+    prompt: str,
+    model: str = None,
+    conversation_history: Optional[List[Dict[str, str]]] = None,
+    mode: str = 'landscape'
+) -> tuple:
     """
-    Generate Manim code using specified AI model based on user prompt and conversation history
-
-    Args:
-        prompt: User's text description of desired animation
-        model: AI model to use (claude-sonnet-4-5, claude-opus-4-5, gemini-3-pro-preview, gpt-5.2-pro)
-        conversation_history: Optional list of previous messages with 'role' and 'content' keys
-
-    Returns:
-        Tuple of (generated_code: str, token_usage: dict)
+    Generate Manim code using Gemini only.
     """
-    # Route to appropriate model implementation
-    if model in ['claude-sonnet-4-5', 'claude-opus-4-5']:
-        return generate_with_claude(prompt, model, conversation_history, mode=mode)
-    elif model in ['gemini-3-pro', 'gemini-3-pro-preview']:
-        return generate_with_gemini(prompt, model, conversation_history, mode=mode)
-    elif model in ['gpt-5.1', 'gpt-5.1-chat-latest', 'gpt-5.2-pro']:
-        return generate_with_chatgpt(prompt, model, conversation_history, mode=mode)
-    else:
-        logger.warning(f"Unknown model '{model}', falling back to claude-sonnet-4-5")
-        return generate_with_claude(prompt, 'claude-sonnet-4-5', conversation_history)
+    model_to_use = model or DEFAULT_GEMINI_MODEL
+    return generate_with_gemini(prompt, model_to_use, conversation_history, mode=mode)
 
 
-
-
-def generate_with_claude(prompt: str, model: str, conversation_history: Optional[List[Dict[str, str]]] = None, mode: str = 'landscape') -> tuple:
+def generate_with_gemini(
+    prompt: str,
+    model: str = 'gemini-3-pro-preview',
+    conversation_history: Optional[List[Dict[str, str]]] = None,
+    mode: str = 'landscape'
+) -> tuple:
     """
-    Generate Manim code using Claude AI (Anthropic)
-
-    Args:
-        prompt: User's text description of desired animation
-        model: Claude model variant (claude-sonnet-4-5 or claude-opus-4-5)
-        conversation_history: Optional list of previous messages
-
-    Returns:
-        Tuple of (generated_code: str, token_usage: dict)
-    """
-    if not ANTHROPIC_API_KEY:
-        raise ValueError("ANTHROPIC_API_KEY environment variable not set")
-
-    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-
-    system_prompt = get_system_prompt(mode)
-
-    try:
-        logger.info("Calling Claude API to generate Manim code...")
-
-        # Build messages list
-        messages = []
-
-        # Add conversation history if provided
-        if conversation_history:
-            logger.info(f"Using {len(conversation_history)} messages from conversation history")
-            messages.extend(conversation_history)
-
-        # Add current user prompt
-        messages.append({
-            "role": "user",
-            "content": f"Generate Manim code for: {prompt}\nOutput orientation: {mode.upper()}"
-        })
-
-        message = client.messages.create(
-            model=model,
-            max_tokens=16384,
-            system=system_prompt,
-            messages=messages
-        )
-
-        # Extract code from response
-        generated_code = ""
-        for block in message.content:
-            if block.type == "text":
-                generated_code = block.text
-                break
-
-        # Extract and clean Python code
-        generated_code = extract_python_code(generated_code)
-
-        # Extract token usage
-        token_usage = {
-            'input_tokens': message.usage.input_tokens,
-            'output_tokens': message.usage.output_tokens,
-            'total_tokens': message.usage.input_tokens + message.usage.output_tokens,
-            'model': model
-        }
-
-        logger.info(f"Successfully generated Manim code. Tokens used: {token_usage['total_tokens']}")
-        return generated_code, token_usage
-
-    except Exception as e:
-        logger.error(f"Error generating code with Claude: {str(e)}")
-        raise Exception(f"AI code generation failed: {str(e)}")
-
-
-def generate_with_gemini(prompt: str, model: str = 'gemini-3-pro-preview', conversation_history: Optional[List[Dict[str, str]]] = None, mode: str = 'landscape') -> tuple:
-    """
-    Generate Manim code using Google Gemini AI
-
-    Args:
-        prompt: User's text description of desired animation
-        conversation_history: Optional list of previous messages
-
-    Returns:
-        Tuple of (generated_code: str, token_usage: dict)
+    Generate Manim code using Google Gemini AI.
     """
     if not GOOGLE_API_KEY:
-        raise ValueError("GOOGLE_API_KEY environment variable not set. Please add your Google API key to use Gemini.")
+        raise ValueError('GOOGLE_API_KEY environment variable not set. Please add your Google API key to use Gemini.')
 
     try:
         import google.generativeai as genai
     except ImportError as exc:
-        raise ImportError("google-generativeai is required for Gemini support. Install with `pip install google-generativeai`.") from exc
+        raise ImportError('google-generativeai is required for Gemini support. Install with `pip install google-generativeai`.') from exc
 
     try:
         genai.configure(api_key=GOOGLE_API_KEY)
+        if model not in ['gemini-3-pro', 'gemini-3-pro-preview']:
+            model = DEFAULT_GEMINI_MODEL
         gemini_model_name = 'gemini-3-pro-preview' if model in ['gemini-3-pro', 'gemini-3-pro-preview'] else model
         gemini_model = genai.GenerativeModel(gemini_model_name)
 
-        history_text = ""
+        history_text = ''
         if conversation_history:
             formatted_history = []
             for msg in conversation_history:
-                role = msg.get("role", "user").capitalize()
-                content = msg.get("content", "")
+                role = msg.get('role', 'user').capitalize()
+                content = msg.get('content', '')
                 formatted_history.append(f"{role}: {content}")
             if formatted_history:
                 history_text = "Conversation history:\n" + "\n".join(formatted_history) + "\n\n"
 
         prompt_text = f"{get_system_prompt(mode)}\n\n{history_text}User: {prompt}\nOutput orientation: {mode.upper()}"
 
-        logger.info("Calling Gemini API to generate Manim code...")
+        logger.info('Calling Gemini API to generate Manim code...')
 
-        # Configure generation settings for longer, more detailed outputs
         generation_config = {
-            "max_output_tokens": 16384,  # Increased for detailed animations
-            "temperature": 0.7,
+            'max_output_tokens': 16384,
+            'temperature': 0.7,
         }
 
         response = gemini_model.generate_content(
             prompt_text,
             generation_config=generation_config
         )
-        generated_code = response.text or ""
+        generated_code = response.text or ''
 
         if not generated_code:
-            raise RuntimeError("Gemini returned an empty response.")
+            raise RuntimeError('Gemini returned an empty response.')
 
-        # Extract and clean Python code
         generated_code = extract_python_code(generated_code)
 
-        # Extract token usage from Gemini response
+        usage_meta = getattr(response, 'usage_metadata', None)
         token_usage = {
-            'input_tokens': getattr(response.usage_metadata, 'prompt_token_count', 0) if hasattr(response, 'usage_metadata') else 0,
-            'output_tokens': getattr(response.usage_metadata, 'candidates_token_count', 0) if hasattr(response, 'usage_metadata') else 0,
-            'total_tokens': getattr(response.usage_metadata, 'total_token_count', 0) if hasattr(response, 'usage_metadata') else 0,
+            'input_tokens': getattr(usage_meta, 'prompt_token_count', 0) if usage_meta else 0,
+            'output_tokens': getattr(usage_meta, 'candidates_token_count', 0) if usage_meta else 0,
+            'total_tokens': getattr(usage_meta, 'total_token_count', 0) if usage_meta else 0,
             'model': gemini_model_name
         }
 
-        logger.info(f"Successfully generated Manim code with Gemini. Tokens used: {token_usage['total_tokens']}")
+        logger.info('Successfully generated Manim code with Gemini. Tokens used: %s', token_usage.get('total_tokens'))
         return generated_code, token_usage
 
     except Exception as e:
-        logger.error(f"Error generating code with Gemini: {str(e)}")
+        logger.error('Error generating code with Gemini: %s', str(e))
         raise Exception(f"Gemini code generation failed: {str(e)}")
-
-
-def generate_with_chatgpt(prompt: str, model: str = 'gpt-5.2-pro', conversation_history: Optional[List[Dict[str, str]]] = None, mode: str = 'landscape') -> tuple:
-    """
-    Generate Manim code using OpenAI ChatGPT
-
-    Args:
-        prompt: User's text description of desired animation
-        conversation_history: Optional list of previous messages
-
-    Returns:
-        Tuple of (generated_code: str, token_usage: dict)
-    """
-    if not OPENAI_API_KEY:
-        raise ValueError("OPENAI_API_KEY environment variable not set. Please add your OpenAI API key to use ChatGPT.")
-
-    try:
-        from openai import OpenAI
-    except ImportError as exc:
-        raise ImportError("openai is required for ChatGPT support. Install with `pip install openai`.") from exc
-
-    try:
-        client = OpenAI(api_key=OPENAI_API_KEY)
-
-        system_prompt = get_system_prompt(mode)
-        openai_model = "gpt-5.1-chat-latest" if model == "gpt-5.1" else model
-
-        history_text = ""
-        if conversation_history:
-            logger.info(f"Using {len(conversation_history)} messages from conversation history for ChatGPT")
-            formatted_history = []
-            for msg in conversation_history:
-                role = (msg.get("role") or "user").capitalize()
-                content = msg.get("content") or ""
-                if content:
-                    formatted_history.append(f"{role}: {content}")
-            if formatted_history:
-                history_text = "Conversation history:\n" + "\n".join(formatted_history) + "\n\n"
-
-        input_text = f"{history_text}User: Generate Manim code for: {prompt}\nOutput orientation: {mode.upper()}."
-
-        generated_code = ""
-        token_usage = None
-        responses_error = None
-
-        # Prefer the Responses API for newer GPT models; fall back to Chat Completions if unavailable.
-        if hasattr(client, "responses") and hasattr(client.responses, "create"):
-            try:
-                logger.info("Calling OpenAI Responses API to generate Manim code...")
-
-                response_kwargs = {
-                    "model": openai_model,
-                    "instructions": system_prompt,
-                    "input": input_text,
-                    "temperature": 0.7,
-                    "max_output_tokens": 16384,  # Increased for detailed animations
-                }
-
-                response = None
-                for _attempt in range(4):
-                    try:
-                        response = client.responses.create(**response_kwargs)
-                        break
-                    except TypeError as type_error:
-                        # Older SDKs or different signatures may require max_tokens instead of max_output_tokens.
-                        message = str(type_error)
-                        if "max_output_tokens" in message and "max_output_tokens" in response_kwargs:
-                            response_kwargs["max_tokens"] = response_kwargs.pop("max_output_tokens")
-                            continue
-                        raise
-                    except Exception as call_error:
-                        responses_error = call_error
-                        message = str(call_error)
-                        match = re.search(r"Unsupported parameter: '([^']+)'", message)
-                        if match:
-                            param = match.group(1)
-                            if param in response_kwargs:
-                                # If the model doesn't support instructions, inline them into the input.
-                                if param == "instructions" and response_kwargs.get("instructions"):
-                                    response_kwargs["input"] = f"{response_kwargs['instructions']}\n\n{response_kwargs.get('input', '')}".strip()
-                                    response_kwargs.pop("instructions", None)
-                                    continue
-                                # Some models may use max_tokens instead of max_output_tokens (or vice versa).
-                                if param == "max_output_tokens":
-                                    response_kwargs["max_tokens"] = response_kwargs.pop("max_output_tokens")
-                                    continue
-                                if param == "max_tokens":
-                                    response_kwargs["max_output_tokens"] = response_kwargs.pop("max_tokens")
-                                    continue
-                                response_kwargs.pop(param, None)
-                                continue
-                        # If the model doesn't support max_output_tokens, fall back to max_tokens.
-                        if (
-                            "max_output_tokens" in response_kwargs
-                            and ("max_output_tokens" in message or "max_tokens" in message)
-                        ):
-                            response_kwargs["max_tokens"] = response_kwargs.pop("max_output_tokens")
-                            continue
-                        raise
-
-                if response is None:
-                    raise responses_error or RuntimeError("OpenAI Responses API returned no response.")
-
-                generated_code = (getattr(response, "output_text", None) or "").strip()
-                if not generated_code:
-                    outputs = getattr(response, "output", None) or []
-                    chunks = []
-                    for output in outputs:
-                        content = getattr(output, "content", None) or []
-                        for part in content:
-                            text = getattr(part, "text", None)
-                            if text:
-                                chunks.append(text)
-                    generated_code = "\n".join(chunks).strip()
-
-                usage = getattr(response, "usage", None)
-                input_tokens = getattr(usage, "input_tokens", None)
-                if input_tokens is None:
-                    input_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-                output_tokens = getattr(usage, "output_tokens", None)
-                if output_tokens is None:
-                    output_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
-                total_tokens = getattr(usage, "total_tokens", None)
-                if total_tokens is None:
-                    total_tokens = (input_tokens or 0) + (output_tokens or 0)
-
-                token_usage = {
-                    'input_tokens': input_tokens or 0,
-                    'output_tokens': output_tokens or 0,
-                    'total_tokens': total_tokens or 0,
-                    'model': openai_model
-                }
-            except Exception as responses_exc:
-                responses_error = responses_exc
-                logger.warning(
-                    f"OpenAI Responses API failed for model '{openai_model}': {responses_error}",
-                    exc_info=True,
-                )
-
-        # Only try Chat Completions for known chat-style models. Some models (e.g. gpt-5.2-pro)
-        # are not compatible with /v1/chat/completions and will return 404.
-        chat_fallback_allowed = openai_model in {"gpt-5.1-chat-latest"} or "chat" in openai_model
-
-        if not generated_code and chat_fallback_allowed:
-            messages = [{"role": "system", "content": system_prompt}]
-            if conversation_history:
-                messages.extend(conversation_history)
-            messages.append({"role": "user", "content": f"Generate Manim code for: {prompt}\nOutput orientation: {mode.upper()}."})
-
-            logger.info("Calling OpenAI Chat Completions API to generate Manim code...")
-            response = client.chat.completions.create(
-                model=openai_model,
-                messages=messages,
-                temperature=0.7,
-                max_tokens=16384  # Increased for detailed animations
-            )
-
-            generated_code = response.choices[0].message.content if response.choices else ""
-
-        if not generated_code:
-            if responses_error and not chat_fallback_allowed:
-                raise responses_error
-            raise RuntimeError("OpenAI returned an empty response.")
-
-        # Extract and clean Python code
-        generated_code = extract_python_code(generated_code)
-
-        if token_usage is None:
-            token_usage = {
-                'input_tokens': response.usage.prompt_tokens if response.usage else 0,
-                'output_tokens': response.usage.completion_tokens if response.usage else 0,
-                'total_tokens': response.usage.total_tokens if response.usage else 0,
-                'model': openai_model
-            }
-
-        logger.info(f"Successfully generated Manim code with ChatGPT. Tokens used: {token_usage['total_tokens']}")
-        return generated_code, token_usage
-
-    except Exception as e:
-        logger.error(f"Error generating code with ChatGPT (model='{model}'): {str(e)}", exc_info=True)
-        raise Exception(f"ChatGPT code generation failed (model='{model}'): {str(e)}")
 
 
 def get_system_prompt(mode: str = 'landscape') -> str:

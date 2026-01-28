@@ -23,10 +23,17 @@ Optional LaTeX support (heavier install):
 
 Set the following in `.env` (examples):
 
-AI keys (at least one required):
+Local DB (Postgres on the same EC2):
 ```
-ANTHROPIC_API_KEY=sk-ant-xxx
-OPENAI_API_KEY=sk-xxx
+DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=postgres
+DB_USER=postgres
+DB_PASSWORD=your-password
+```
+
+AI keys (Gemini only):
+```
 GOOGLE_API_KEY=your-google-key
 ```
 
