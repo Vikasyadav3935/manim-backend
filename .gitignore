@@ -5,7 +5,8 @@ dist/
 build/
 .vscode/
 .env
-.env.example
+.env.local
+.env.*.local
 storage/
 .venv-manim/
 manim_worker/__pycache__/
